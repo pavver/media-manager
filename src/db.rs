@@ -3,10 +3,11 @@ use sea_orm::ConnectionTrait;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Notify, RwLock, mpsc};
 use uuid::Uuid;
 
-use crate::types::{DownloadCommand, MediaCacheEntry, MediaCategory, MediaSourceType};
+use crate::types::{DownloadCommand, MediaCacheEntry, MediaCategory, MediaSourceType, get_available_bytes_from};
 
 pub struct MediaManager {
     pub(crate) data_dir: PathBuf,
@@ -63,6 +64,12 @@ impl MediaManager {
 
     pub async fn get_global() -> Option<Arc<Self>> {
         MEDIA_MANAGER.read().await.as_ref().cloned()
+    }
+
+    /// Retrieve entry strictly from RAM cache without querying database
+    pub async fn get_cached_entry(&self, file_id: &str) -> Option<MediaCacheEntry> {
+        let entries = self.entries.read().await;
+        entries.get(file_id).cloned()
     }
 
     pub async fn get_or_load_entry(&self, file_id: &str) -> Option<MediaCacheEntry> {
@@ -200,5 +207,44 @@ impl MediaManager {
             let mut entries = self.entries.write().await;
             entries.remove(file_id);
         }
+    }
+
+    /// Reads a downloaded chunk of a file. Returns empty vector if the requested chunk offset is not yet downloaded.
+    pub async fn read_chunk(&self, file_id: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
+        let entry = self.get_or_load_entry(file_id).await
+            .ok_or_else(|| format!("Media file not found: {}", file_id))?;
+
+        if offset >= entry.total_size {
+            return Ok(Vec::new());
+        }
+
+        let mut file = tokio::fs::File::open(&entry.file_path)
+            .await
+            .map_err(|e| format!("Failed to open media file: {}", e))?;
+
+        let available = {
+            if entry.is_fully_loaded {
+                entry.total_size - offset
+            } else {
+                get_available_bytes_from(&entry.loaded_ranges, offset)
+            }
+        };
+
+        if available == 0 {
+            return Ok(Vec::new());
+        }
+
+        let to_read = std::cmp::min(length as u64, available) as usize;
+        let mut buffer = vec![0; to_read];
+
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(|e| format!("Failed to seek media file: {}", e))?;
+
+        file.read_exact(&mut buffer)
+            .await
+            .map_err(|e| format!("Failed to read media chunk: {}", e))?;
+
+        Ok(buffer)
     }
 }

@@ -1,6 +1,6 @@
 use media_manager::{
     MediaManager, MediaRegisterBuilder, MediaCategory, MediaSourceType,
-    delete_media_file
+    delete_media_file, read_chunk
 };
 
 #[tokio::test]
@@ -152,3 +152,42 @@ async fn test_recursive_deletion_in_memory_sqlite() {
 
     let _ = std::fs::remove_dir_all(temp_dir);
 }
+
+#[tokio::test]
+async fn test_read_chunk_in_memory_sqlite() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_sqlite_memory_read");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager with memory DB");
+
+    // Save test bytes "hello world" (11 bytes)
+    let entry = MediaRegisterBuilder::new(manager.clone(), "test_read".to_string(), MediaCategory::Document)
+        .save_bytes(b"hello world".to_vec())
+        .await
+        .expect("Failed to save bytes");
+
+    // Read full file
+    let chunk_full = read_chunk(manager.clone(), "test_read".to_string(), 0, 20).await;
+    assert!(chunk_full.is_ok());
+    assert_eq!(chunk_full.unwrap(), b"hello world");
+
+    // Read partial chunk
+    let chunk_part = read_chunk(manager.clone(), "test_read".to_string(), 6, 5).await;
+    assert!(chunk_part.is_ok());
+    assert_eq!(chunk_part.unwrap(), b"world");
+
+    // Read offset out of bounds
+    let chunk_empty = read_chunk(manager.clone(), "test_read".to_string(), 15, 5).await;
+    assert!(chunk_empty.is_ok());
+    assert!(chunk_empty.unwrap().is_empty());
+
+    let _ = std::fs::remove_file(entry.file_path);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+

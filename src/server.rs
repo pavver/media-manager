@@ -141,7 +141,7 @@ pub async fn start_local_http_server(manager: Arc<MediaManager>) {
 
                     while current_pos < total_size {
                         let available = {
-                            match manager_clone.get_or_load_entry(&file_id).await {
+                            match manager_clone.get_cached_entry(&file_id).await {
                                 Some(entry) => {
                                     if entry.is_fully_loaded {
                                         total_size - current_pos
@@ -171,9 +171,7 @@ pub async fn start_local_http_server(manager: Arc<MediaManager>) {
                             }
                         } else {
                             let is_completed = {
-                                manager_clone
-                                    .get_or_load_entry(&file_id)
-                                    .await
+                                manager_clone.get_cached_entry(&file_id).await
                                     .map(|e| e.is_fully_loaded)
                                     .unwrap_or(false)
                             };

@@ -48,6 +48,15 @@ pub async fn evict_from_memory(manager: Arc<MediaManager>, file_id: String) -> R
     Ok(())
 }
 
+pub async fn read_chunk(
+    manager: Arc<MediaManager>,
+    file_id: String,
+    offset: u64,
+    length: u32,
+) -> Result<Vec<u8>, String> {
+    manager.read_chunk(&file_id, offset, length).await
+}
+
 pub async fn delete_media_file(manager: Arc<MediaManager>, file_id: String) -> Result<(), String> {
     let _ = stop_download(manager.clone(), file_id.clone()).await;
 
