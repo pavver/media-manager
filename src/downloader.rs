@@ -45,6 +45,7 @@ pub async fn start_download(
             last_accessed_at: chrono::Utc::now().timestamp_millis() as u64,
             keep_forever,
             is_fully_loaded: false,
+            meta_json: None,
             loaded_ranges: Vec::new(),
         },
     };

@@ -18,6 +18,8 @@ pub struct Model {
     pub last_accessed_at: i64,
     pub keep_forever: bool,
     pub is_fully_loaded: bool,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub meta_json: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -12,6 +12,7 @@ pub struct MediaRegisterBuilder {
     source_id: Option<String>,
     keep_forever: bool,
     url: Option<String>,
+    meta_json: Option<String>,
 }
 
 impl MediaRegisterBuilder {
@@ -24,6 +25,7 @@ impl MediaRegisterBuilder {
             source_id: None,
             keep_forever: false,
             url: None,
+            meta_json: None,
         }
     }
 
@@ -47,6 +49,11 @@ impl MediaRegisterBuilder {
         self
     }
 
+    pub fn meta_json(mut self, meta_json: String) -> Self {
+        self.meta_json = Some(meta_json);
+        self
+    }
+
     /// Registers an already existing file in the storage under management.
     /// Returns error if the file does not physically exist.
     pub async fn register_local_file(self, file_path: PathBuf) -> Result<MediaCacheEntry, String> {
@@ -57,7 +64,7 @@ impl MediaRegisterBuilder {
         let metadata = tokio::fs::metadata(&file_path)
             .await
             .map_err(|e| format!("Failed to read file metadata: {}", e))?;
-
+        
         let total_size = metadata.len();
 
         let entry = MediaCacheEntry {
@@ -72,6 +79,7 @@ impl MediaRegisterBuilder {
             last_accessed_at: chrono::Utc::now().timestamp_millis() as u64,
             keep_forever: self.keep_forever,
             is_fully_loaded: true,
+            meta_json: self.meta_json,
             loaded_ranges: vec![(0, total_size)],
         };
 
@@ -108,6 +116,7 @@ impl MediaRegisterBuilder {
             last_accessed_at: chrono::Utc::now().timestamp_millis() as u64,
             keep_forever: self.keep_forever,
             is_fully_loaded: true,
+            meta_json: self.meta_json,
             loaded_ranges: vec![(0, total_size)],
         };
 

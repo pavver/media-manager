@@ -1,0 +1,154 @@
+use media_manager::{
+    MediaManager, MediaRegisterBuilder, MediaCategory, MediaSourceType,
+    delete_media_file
+};
+
+#[tokio::test]
+async fn test_builder_save_bytes_in_memory_sqlite() {
+    // In-memory SQLite connection acts as a 100% mock of physical DB file
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_sqlite_memory");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager with memory DB");
+
+    let builder = MediaRegisterBuilder::new(manager.clone(), "test_bytes_123".to_string(), MediaCategory::Image)
+        .source_type(MediaSourceType::Chat)
+        .source_id("source_123".to_string());
+
+    let entry_res = builder.save_bytes(vec![1, 2, 3, 4, 5]).await;
+    assert!(entry_res.is_ok(), "Expected builder save_bytes to succeed");
+    
+    let entry = entry_res.unwrap();
+    assert_eq!(entry.file_id, "test_bytes_123");
+    assert_eq!(entry.total_size, 5);
+    assert!(entry.is_fully_loaded);
+    assert_eq!(entry.source_id, Some("source_123".to_string()));
+
+    // Verify record exists in DB using get_or_load_entry
+    let loaded_entry = manager.get_or_load_entry("test_bytes_123").await;
+    assert!(loaded_entry.is_some());
+    let loaded = loaded_entry.unwrap();
+    assert_eq!(loaded.total_size, 5);
+
+    // Cleanup generated file on disk
+    let _ = std::fs::remove_file(entry.file_path);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
+#[tokio::test]
+async fn test_builder_register_local_file_in_memory_sqlite() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_sqlite_memory_file");
+    let _ = std::fs::create_dir_all(&temp_dir);
+    
+    let test_file = temp_dir.join("existing_file.mp4");
+    std::fs::write(&test_file, b"testdata12").unwrap();
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager with memory DB");
+
+    let builder = MediaRegisterBuilder::new(manager.clone(), "test_local_file".to_string(), MediaCategory::Video)
+        .source_type(MediaSourceType::Camera)
+        .source_id("camera_1".to_string())
+        .keep_forever(true);
+
+    let entry_res = builder.register_local_file(test_file.clone()).await;
+    assert!(entry_res.is_ok(), "Expected builder register_local_file to succeed");
+    
+    let entry = entry_res.unwrap();
+    assert_eq!(entry.file_id, "test_local_file");
+    assert_eq!(entry.total_size, 10);
+    assert!(entry.keep_forever);
+
+    // Verify metadata was loaded successfully
+    let loaded = manager.get_or_load_entry("test_local_file").await.unwrap();
+    assert_eq!(loaded.total_size, 10);
+    assert!(loaded.keep_forever);
+
+    let _ = std::fs::remove_file(test_file);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
+#[tokio::test]
+async fn test_recursive_deletion_in_memory_sqlite() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_sqlite_memory_delete");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    // Create mock files on disk to verify physical deletion
+    let video_path = temp_dir.join("video_1.mp4");
+    let thumb_path = temp_dir.join("video_1_thumb.jpg");
+    let screen_path = temp_dir.join("video_1_screen.jpg");
+
+    std::fs::write(&video_path, b"video_data").unwrap();
+    std::fs::write(&thumb_path, b"thumb_data").unwrap();
+    std::fs::write(&screen_path, b"screen_data").unwrap();
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager with memory DB");
+
+    // Register thumbnail file in MediaManager
+    let thumb_entry = MediaRegisterBuilder::new(manager.clone(), "video_1_thumb".to_string(), MediaCategory::Image)
+        .source_type(MediaSourceType::Camera)
+        .source_id("camera_1".to_string())
+        .register_local_file(thumb_path.clone())
+        .await
+        .expect("Failed to register thumbnail file");
+
+    // Register screenshot file in MediaManager
+    let screen_entry = MediaRegisterBuilder::new(manager.clone(), "video_1_screen".to_string(), MediaCategory::Image)
+        .source_type(MediaSourceType::Camera)
+        .source_id("camera_1".to_string())
+        .register_local_file(screen_path.clone())
+        .await
+        .expect("Failed to register screenshot file");
+
+    // Register primary video with meta_json pointing to thumbnail and screenshot IDs
+    let meta_json_val = serde_json::json!({
+        "thumbnail_file_id": thumb_entry.file_id,
+        "screenshot_file_id": screen_entry.file_id
+    }).to_string();
+
+    let video_entry = MediaRegisterBuilder::new(manager.clone(), "video_1".to_string(), MediaCategory::Video)
+        .source_type(MediaSourceType::Camera)
+        .source_id("camera_1".to_string())
+        .meta_json(meta_json_val)
+        .register_local_file(video_path.clone())
+        .await
+        .expect("Failed to register video file");
+
+    // Assert files exist on disk before deletion
+    assert!(video_path.exists());
+    assert!(thumb_path.exists());
+    assert!(screen_path.exists());
+
+    // Execute recursive deletion
+    let delete_res = delete_media_file(manager.clone(), video_entry.file_id.clone()).await;
+    assert!(delete_res.is_ok(), "Expected recursive deletion to succeed");
+
+    // Verify all associated files on disk are physically deleted!
+    assert!(!video_path.exists(), "Primary video file should be deleted");
+    assert!(!thumb_path.exists(), "Associated thumbnail file should be deleted recursively");
+    assert!(!screen_path.exists(), "Associated screenshot file should be deleted recursively");
+
+    // Verify database entries are deleted
+    assert!(manager.get_or_load_entry("video_1").await.is_none());
+    assert!(manager.get_or_load_entry("video_1_thumb").await.is_none());
+    assert!(manager.get_or_load_entry("video_1_screen").await.is_none());
+
+    let _ = std::fs::remove_dir_all(temp_dir);
+}

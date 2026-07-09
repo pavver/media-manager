@@ -105,6 +105,7 @@ impl MediaManager {
             last_accessed_at: db_entry.last_accessed_at as u64,
             keep_forever: db_entry.keep_forever,
             is_fully_loaded: db_entry.is_fully_loaded,
+            meta_json: db_entry.meta_json,
             loaded_ranges,
         };
 
@@ -132,6 +133,7 @@ impl MediaManager {
             last_accessed_at: Set(entry.last_accessed_at as i64),
             keep_forever: Set(entry.keep_forever),
             is_fully_loaded: Set(entry.is_fully_loaded),
+            meta_json: Set(entry.meta_json.clone()),
         };
 
         let _ = crate::entities::media_entry::Entity::insert(active_model)
@@ -150,6 +152,7 @@ impl MediaManager {
                     crate::entities::media_entry::Column::LastAccessedAt,
                     crate::entities::media_entry::Column::KeepForever,
                     crate::entities::media_entry::Column::IsFullyLoaded,
+                    crate::entities::media_entry::Column::MetaJson,
                 ])
                 .to_owned(),
             )

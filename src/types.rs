@@ -118,6 +118,7 @@ pub struct MediaCacheEntry {
     pub last_accessed_at: u64,
     pub keep_forever: bool,
     pub is_fully_loaded: bool,
+    pub meta_json: Option<String>,
     pub loaded_ranges: Vec<(u64, u64)>,
 }
 

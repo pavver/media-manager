@@ -51,15 +51,26 @@ pub async fn evict_from_memory(manager: Arc<MediaManager>, file_id: String) -> R
 pub async fn delete_media_file(manager: Arc<MediaManager>, file_id: String) -> Result<(), String> {
     let _ = stop_download(manager.clone(), file_id.clone()).await;
 
-    let (file_path, exists) = {
+    let (file_path, exists, meta_json) = {
         if let Some(entry) = manager.get_or_load_entry(&file_id).await {
-            (Some(PathBuf::from(entry.file_path)), true)
+            (Some(PathBuf::from(entry.file_path)), true, entry.meta_json)
         } else {
-            (None, false)
+            (None, false, None)
         }
     };
 
     if exists {
+        if let Some(ref meta) = meta_json {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(meta) {
+                if let Some(thumb_id) = val.get("thumbnail_file_id").and_then(|v| v.as_str()) {
+                    let _ = Box::pin(delete_media_file(manager.clone(), thumb_id.to_string())).await;
+                }
+                if let Some(screen_id) = val.get("screenshot_file_id").and_then(|v| v.as_str()) {
+                    let _ = Box::pin(delete_media_file(manager.clone(), screen_id.to_string())).await;
+                }
+            }
+        }
+
         if let Some(path) = file_path {
             if path.exists() {
                 let _ = tokio::fs::remove_file(path).await;
