@@ -101,3 +101,19 @@ pub async fn get_media_file_path(manager: Arc<MediaManager>, file_id: String) ->
 // Returns a loopback URL (e.g. http://127.0.0.1:54321/media/uuid) to pass to ExoPlayer
 pub async fn get_local_media_url(manager: Arc<MediaManager>, file_id: String) -> Result<Option<String>, String>;
 ```
+
+### Local Media Registration (Builder Pattern)
+Allows registering already existing files or saving raw in-memory bytes into cache storage.
+```rust
+// Initialize the builder
+let builder = MediaRegisterBuilder::new(manager, file_id, category)
+    .source_type(MediaSourceType::Camera)
+    .source_id("camera_uuid".to_string())
+    .keep_forever(true);
+
+// Option A: Register an existing local file on disk
+let entry = builder.register_local_file(PathBuf::from("/path/to/file.mp4")).await?;
+
+// Option B: Save raw bytes to local data directory and register
+let entry = builder.save_bytes(raw_mp3_data).await?;
+```
