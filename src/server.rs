@@ -83,7 +83,9 @@ pub async fn start_local_http_server(manager: Arc<MediaManager>) {
                             lock.get(&file_id).cloned()
                         };
                         if let Some(sender) = sender_opt {
-                            let _ = sender.send(DownloadCommand::SeekPriority(range_start)).await;
+                            let _ = sender
+                                .send(DownloadCommand::SeekPriority(range_start))
+                                .await;
                         }
                     }
 
@@ -102,7 +104,9 @@ pub async fn start_local_http_server(manager: Arc<MediaManager>) {
                         Ok(f) => f,
                         Err(_) => {
                             let _ = socket
-                                .write_all(b"HTTP/1.1 500 Internal Error\r\nConnection: close\r\n\r\n")
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Error\r\nConnection: close\r\n\r\n",
+                                )
                                 .await;
                             return;
                         }
@@ -167,7 +171,9 @@ pub async fn start_local_http_server(manager: Arc<MediaManager>) {
                             }
                         } else {
                             let is_completed = {
-                                manager_clone.get_or_load_entry(&file_id).await
+                                manager_clone
+                                    .get_or_load_entry(&file_id)
+                                    .await
                                     .map(|e| e.is_fully_loaded)
                                     .unwrap_or(false)
                             };

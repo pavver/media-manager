@@ -1,3 +1,4 @@
+pub mod builder;
 pub mod db;
 pub mod downloader;
 pub mod entities;
@@ -5,10 +6,13 @@ pub mod server;
 pub mod types;
 
 // Re-exports
+pub use builder::MediaRegisterBuilder;
 pub use db::MediaManager;
 pub use downloader::{start_download, stop_download};
 pub use server::start_local_http_server;
-pub use types::{DownloadEvent, MediaCacheEntry, MediaCategory, MediaSourceType, MediaDownloadCallback};
+pub use types::{
+    DownloadEvent, MediaCacheEntry, MediaCategory, MediaDownloadCallback, MediaSourceType,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;

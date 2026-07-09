@@ -28,11 +28,14 @@ impl MediaManager {
         let db = sea_orm::Database::connect(&conn_str)
             .await
             .map_err(|e| format!("Failed to connect to SQLite: {}", e))?;
-        
+
         Self::init_with_connection(db, data_dir).await
     }
 
-    pub async fn init_with_connection(db: sea_orm::DatabaseConnection, data_dir: PathBuf) -> Result<Arc<Self>, String> {
+    pub async fn init_with_connection(
+        db: sea_orm::DatabaseConnection,
+        data_dir: PathBuf,
+    ) -> Result<Arc<Self>, String> {
         let builder = db.get_database_backend();
         let schema = sea_orm::Schema::new(builder);
 
@@ -76,12 +79,14 @@ impl MediaManager {
             .await
             .ok()??;
 
-        let db_ranges = db_entry.find_related(crate::entities::loaded_range::Entity)
+        let db_ranges = db_entry
+            .find_related(crate::entities::loaded_range::Entity)
             .all(&self.db_conn)
             .await
             .unwrap_or_default();
 
-        let loaded_ranges = db_ranges.into_iter()
+        let loaded_ranges = db_ranges
+            .into_iter()
             .map(|r| (r.start_offset as u64, r.end_offset as u64))
             .collect::<Vec<_>>();
 
@@ -131,20 +136,22 @@ impl MediaManager {
 
         let _ = crate::entities::media_entry::Entity::insert(active_model)
             .on_conflict(
-                sea_orm::sea_query::OnConflict::column(crate::entities::media_entry::Column::FileId)
-                    .update_columns([
-                        crate::entities::media_entry::Column::Url,
-                        crate::entities::media_entry::Column::FilePath,
-                        crate::entities::media_entry::Column::TotalSize,
-                        crate::entities::media_entry::Column::Category,
-                        crate::entities::media_entry::Column::SourceType,
-                        crate::entities::media_entry::Column::SourceId,
-                        crate::entities::media_entry::Column::CreatedAt,
-                        crate::entities::media_entry::Column::LastAccessedAt,
-                        crate::entities::media_entry::Column::KeepForever,
-                        crate::entities::media_entry::Column::IsFullyLoaded,
-                    ])
-                    .to_owned()
+                sea_orm::sea_query::OnConflict::column(
+                    crate::entities::media_entry::Column::FileId,
+                )
+                .update_columns([
+                    crate::entities::media_entry::Column::Url,
+                    crate::entities::media_entry::Column::FilePath,
+                    crate::entities::media_entry::Column::TotalSize,
+                    crate::entities::media_entry::Column::Category,
+                    crate::entities::media_entry::Column::SourceType,
+                    crate::entities::media_entry::Column::SourceId,
+                    crate::entities::media_entry::Column::CreatedAt,
+                    crate::entities::media_entry::Column::LastAccessedAt,
+                    crate::entities::media_entry::Column::KeepForever,
+                    crate::entities::media_entry::Column::IsFullyLoaded,
+                ])
+                .to_owned(),
             )
             .exec(&self.db_conn)
             .await;
@@ -154,16 +161,17 @@ impl MediaManager {
         self.save_metadata_only(entry).await;
 
         use sea_orm::ActiveValue::Set;
+        use sea_orm::ColumnTrait;
         use sea_orm::EntityTrait;
         use sea_orm::QueryFilter;
-        use sea_orm::ColumnTrait;
 
         let _ = crate::entities::loaded_range::Entity::delete_many()
             .filter(crate::entities::loaded_range::Column::FileId.eq(entry.file_id.clone()))
             .exec(&self.db_conn)
             .await;
 
-        let active_ranges: Vec<crate::entities::loaded_range::ActiveModel> = entry.loaded_ranges
+        let active_ranges: Vec<crate::entities::loaded_range::ActiveModel> = entry
+            .loaded_ranges
             .iter()
             .map(|&(start, end)| crate::entities::loaded_range::ActiveModel {
                 file_id: Set(entry.file_id.clone()),

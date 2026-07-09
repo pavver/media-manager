@@ -158,4 +158,3 @@ pub fn get_available_bytes_from(ranges: &[(u64, u64)], offset: u64) -> u64 {
     }
     0
 }
-

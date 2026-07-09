@@ -8,7 +8,10 @@ use uuid::Uuid;
 use notifiapp_protocol::client::NotifiClient;
 
 use crate::db::MediaManager;
-use crate::types::{DownloadCommand, DownloadEvent, MediaCacheEntry, MediaCategory, MediaSourceType, is_byte_loaded, merge_ranges};
+use crate::types::{
+    DownloadCommand, DownloadEvent, MediaCacheEntry, MediaCategory, MediaSourceType,
+    is_byte_loaded, merge_ranges,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn start_download(
@@ -72,7 +75,9 @@ pub async fn start_download(
             {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    manager_clone.notify_failed(file_id_clone, e.to_string()).await;
+                    manager_clone
+                        .notify_failed(file_id_clone, e.to_string())
+                        .await;
                     return;
                 }
             }
@@ -84,7 +89,8 @@ pub async fn start_download(
             if total_size == 0 {
                 // Try HEAD request
                 if let Ok(res) = http.head(url_str).send().await {
-                    if let Some(len) = res.headers()
+                    if let Some(len) = res
+                        .headers()
                         .get(reqwest::header::CONTENT_LENGTH)
                         .and_then(|h| h.to_str().ok())
                         .and_then(|s| s.parse::<u64>().ok())
@@ -96,7 +102,9 @@ pub async fn start_download(
                 // Try GET Range bytes=0-0 fallback
                 if total_size == 0 {
                     if let Ok(res) = http.get(url_str).header("Range", "bytes=0-0").send().await {
-                        if let Some(content_range) = res.headers().get(reqwest::header::CONTENT_RANGE) {
+                        if let Some(content_range) =
+                            res.headers().get(reqwest::header::CONTENT_RANGE)
+                        {
                             if let Some(cr_str) = content_range.to_str().ok() {
                                 if let Some(slash_idx) = cr_str.rfind('/') {
                                     if let Ok(len) = cr_str[slash_idx + 1..].parse::<u64>() {
@@ -130,13 +138,17 @@ pub async fn start_download(
         {
             Ok(f) => f,
             Err(e) => {
-                manager_clone.notify_failed(file_id_clone, e.to_string()).await;
+                manager_clone
+                    .notify_failed(file_id_clone, e.to_string())
+                    .await;
                 return;
             }
         };
 
         if let Err(e) = file.set_len(total_size).await {
-            manager_clone.notify_failed(file_id_clone, e.to_string()).await;
+            manager_clone
+                .notify_failed(file_id_clone, e.to_string())
+                .await;
             return;
         }
 
@@ -191,7 +203,14 @@ pub async fn start_download(
                 // HTTP download path
                 match http
                     .get(url_str)
-                    .header("Range", format!("bytes={}-{}", current_offset, current_offset + request_len - 1))
+                    .header(
+                        "Range",
+                        format!(
+                            "bytes={}-{}",
+                            current_offset,
+                            current_offset + request_len - 1
+                        ),
+                    )
                     .send()
                     .await
                 {
@@ -199,7 +218,7 @@ pub async fn start_download(
                         if resp.status().is_success() {
                             match resp.bytes().await {
                                 Ok(b) => Ok(b.to_vec()),
-                                Err(e) => Err(e.to_string())
+                                Err(e) => Err(e.to_string()),
                             }
                         } else {
                             Err(format!("HTTP error status: {}", resp.status()))
@@ -209,12 +228,14 @@ pub async fn start_download(
                 }
             } else if let Some(ref ws) = client_ws {
                 // WebSocket download path
-                let file_uuid = Uuid::parse_str(&file_id_clone)
-                    .map_err(|e| e.to_string());
-                
+                let file_uuid = Uuid::parse_str(&file_id_clone).map_err(|e| e.to_string());
+
                 match file_uuid {
                     Ok(uuid) => {
-                        match ws.get_media_chunk(uuid, current_offset, request_len as u32).await {
+                        match ws
+                            .get_media_chunk(uuid, current_offset, request_len as u32)
+                            .await
+                        {
                             Ok((_, data)) => Ok(data),
                             Err(e) => Err(format!("{:?}", e)),
                         }
@@ -228,7 +249,9 @@ pub async fn start_download(
             let data = match data_res {
                 Ok(d) => d,
                 Err(err_msg) => {
-                    manager_clone.notify_failed(file_id_clone.clone(), err_msg).await;
+                    manager_clone
+                        .notify_failed(file_id_clone.clone(), err_msg)
+                        .await;
                     return;
                 }
             };
@@ -241,11 +264,15 @@ pub async fn start_download(
             }
 
             if file.seek(SeekFrom::Start(current_offset)).await.is_err() {
-                manager_clone.notify_failed(file_id_clone.clone(), "Seek error".to_string()).await;
+                manager_clone
+                    .notify_failed(file_id_clone.clone(), "Seek error".to_string())
+                    .await;
                 return;
             }
             if file.write_all(&data).await.is_err() {
-                manager_clone.notify_failed(file_id_clone.clone(), "Write error".to_string()).await;
+                manager_clone
+                    .notify_failed(file_id_clone.clone(), "Write error".to_string())
+                    .await;
                 return;
             }
 
@@ -257,7 +284,10 @@ pub async fn start_download(
             };
 
             let len = data.len() as u64;
-            merge_ranges(&mut entry.loaded_ranges, (current_offset, current_offset + len));
+            merge_ranges(
+                &mut entry.loaded_ranges,
+                (current_offset, current_offset + len),
+            );
 
             let loaded_sum: u64 = entry.loaded_ranges.iter().map(|r| r.1 - r.0).sum();
             if loaded_sum >= total_size {
@@ -268,7 +298,12 @@ pub async fn start_download(
             manager_clone.save_entry_to_db(&entry).await;
 
             manager_clone
-                .notify_progress(file_id_clone.clone(), loaded_sum, total_size, bytes_per_second)
+                .notify_progress(
+                    file_id_clone.clone(),
+                    loaded_sum,
+                    total_size,
+                    bytes_per_second,
+                )
                 .await;
 
             let notifier_opt = {
@@ -280,7 +315,9 @@ pub async fn start_download(
             }
 
             if entry.is_fully_loaded {
-                manager_clone.notify_completed(file_id_clone.clone(), entry.file_path.clone()).await;
+                manager_clone
+                    .notify_completed(file_id_clone.clone(), entry.file_path.clone())
+                    .await;
                 manager_clone.evict_from_ram(&file_id_clone).await;
                 break;
             }
@@ -288,7 +325,11 @@ pub async fn start_download(
             current_offset += len;
         }
 
-        manager_clone.download_cancers.lock().unwrap().remove(&file_id_clone);
+        manager_clone
+            .download_cancers
+            .lock()
+            .unwrap()
+            .remove(&file_id_clone);
     });
 
     Ok(())
@@ -303,7 +344,13 @@ pub async fn stop_download(manager: Arc<MediaManager>, file_id: String) -> Resul
 }
 
 impl MediaManager {
-    pub(crate) async fn notify_progress(&self, file_id: String, loaded_bytes: u64, total_bytes: u64, bytes_per_second: u64) {
+    pub(crate) async fn notify_progress(
+        &self,
+        file_id: String,
+        loaded_bytes: u64,
+        total_bytes: u64,
+        bytes_per_second: u64,
+    ) {
         let active_listeners: Vec<Arc<dyn crate::types::MediaDownloadCallback>> = {
             let lock = self.listeners.lock().unwrap();
             lock.values().cloned().collect()
