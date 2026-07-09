@@ -85,8 +85,7 @@ impl MediaRegisterBuilder {
 
         self.manager.save_entry_to_db(&entry).await;
 
-        let mut entries = self.manager.entries.write().await;
-        entries.insert(self.file_id, entry.clone());
+        self.manager.entries.insert(self.file_id.clone(), entry.clone(), self.manager.download_cancers.clone()).await;
 
         Ok(entry)
     }
@@ -122,8 +121,7 @@ impl MediaRegisterBuilder {
 
         self.manager.save_entry_to_db(&entry).await;
 
-        let mut entries = self.manager.entries.write().await;
-        entries.insert(self.file_id, entry.clone());
+        self.manager.entries.insert(self.file_id.clone(), entry.clone(), self.manager.download_cancers.clone()).await;
 
         Ok(entry)
     }

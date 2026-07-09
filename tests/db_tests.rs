@@ -191,3 +191,50 @@ async fn test_read_chunk_in_memory_sqlite() {
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 
+#[tokio::test]
+async fn test_ram_gc_inactivity_timeout() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_gc");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager");
+
+    // Starts GC because item is inserted in entries RAM map
+    let entry = MediaRegisterBuilder::new(manager.clone(), "test_gc".to_string(), MediaCategory::Image)
+        .save_bytes(b"data".to_vec())
+        .await
+        .expect("Failed to save bytes");
+
+    // 1. Verify entry is present
+    assert!(manager.get_cached_entry("test_gc").await.is_some());
+
+    // 2. Artificially age the entry by 35 seconds to simulate inactivity
+    manager.entries.age_entry_for_test("test_gc", 35_000).await;
+
+    // 3. Pause tokio time to virtually control GC sleep cycle without blocking
+    tokio::time::pause();
+    
+    // Advance time by 20 seconds to trigger background GC sleep wakeup
+    tokio::time::advance(tokio::time::Duration::from_secs(20)).await;
+
+    // Resume tokio time and yield execution to let the GC thread run its task
+    tokio::time::resume();
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    // 4. Verify the entry has been evicted
+    let cached = manager.entries.get_all().await;
+    assert!(cached.get("test_gc").is_none(), "Should be evicted from RAM cache");
+
+    // 5. Verify GC suspended itself since RAM cache became empty
+    assert!(!manager.entries.is_gc_active(), "GC should suspend");
+
+    let _ = std::fs::remove_file(entry.file_path);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
+

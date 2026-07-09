@@ -8,14 +8,15 @@ use tokio::sync::{Notify, RwLock, mpsc};
 use uuid::Uuid;
 
 use crate::types::{DownloadCommand, MediaCacheEntry, MediaCategory, MediaSourceType, get_available_bytes_from};
+use crate::ram_cache::RamCache;
 
 pub struct MediaManager {
     pub(crate) data_dir: PathBuf,
     pub(crate) db_conn: sea_orm::DatabaseConnection,
-    pub(crate) entries: Arc<RwLock<HashMap<String, MediaCacheEntry>>>,
+    pub entries: RamCache,
     pub(crate) listeners: Mutex<HashMap<Uuid, Arc<dyn crate::types::MediaDownloadCallback>>>,
     pub(crate) write_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
-    pub(crate) download_cancers: Mutex<HashMap<String, mpsc::Sender<DownloadCommand>>>,
+    pub(crate) download_cancers: Arc<Mutex<HashMap<String, mpsc::Sender<DownloadCommand>>>>,
     pub(crate) local_port: Arc<RwLock<Option<u16>>>,
 }
 
@@ -49,10 +50,10 @@ impl MediaManager {
         let manager = Arc::new(Self {
             data_dir,
             db_conn: db,
-            entries: Arc::new(RwLock::new(HashMap::new())),
+            entries: RamCache::new(),
             listeners: Mutex::new(HashMap::new()),
             write_notifiers: Mutex::new(HashMap::new()),
-            download_cancers: Mutex::new(HashMap::new()),
+            download_cancers: Arc::new(Mutex::new(HashMap::new())),
             local_port: Arc::new(RwLock::new(None)),
         });
 
@@ -66,18 +67,14 @@ impl MediaManager {
         MEDIA_MANAGER.read().await.as_ref().cloned()
     }
 
-    /// Retrieve entry strictly from RAM cache without querying database
+    /// Retrieve entry strictly from RAM cache and update its last_accessed_at timestamp
     pub async fn get_cached_entry(&self, file_id: &str) -> Option<MediaCacheEntry> {
-        let entries = self.entries.read().await;
-        entries.get(file_id).cloned()
+        self.entries.get(file_id).await
     }
 
     pub async fn get_or_load_entry(&self, file_id: &str) -> Option<MediaCacheEntry> {
-        {
-            let entries = self.entries.read().await;
-            if let Some(entry) = entries.get(file_id) {
-                return Some(entry.clone());
-            }
+        if let Some(entry) = self.entries.get(file_id).await {
+            return Some(entry);
         }
 
         use sea_orm::{EntityTrait, ModelTrait};
@@ -119,8 +116,8 @@ impl MediaManager {
         entry.last_accessed_at = chrono::Utc::now().timestamp_millis() as u64;
         self.save_metadata_only(&entry).await;
 
-        let mut entries = self.entries.write().await;
-        entries.insert(file_id.to_string(), entry.clone());
+        self.entries.insert(file_id.to_string(), entry.clone(), self.download_cancers.clone()).await;
+
         Some(entry)
     }
 
@@ -169,6 +166,7 @@ impl MediaManager {
 
     pub(crate) async fn save_entry_to_db(&self, entry: &MediaCacheEntry) {
         self.save_metadata_only(entry).await;
+        self.entries.insert(entry.file_id.clone(), entry.clone(), self.download_cancers.clone()).await;
 
         use sea_orm::ActiveValue::Set;
         use sea_orm::ColumnTrait;
@@ -204,8 +202,7 @@ impl MediaManager {
         };
 
         if !is_downloading {
-            let mut entries = self.entries.write().await;
-            entries.remove(file_id);
+            self.entries.remove(file_id).await;
         }
     }
 

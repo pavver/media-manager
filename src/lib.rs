@@ -2,6 +2,7 @@ pub mod builder;
 pub mod db;
 pub mod downloader;
 pub mod entities;
+pub mod ram_cache;
 pub mod server;
 pub mod types;
 
@@ -91,8 +92,7 @@ pub async fn delete_media_file(manager: Arc<MediaManager>, file_id: String) -> R
             .exec(&manager.db_conn)
             .await;
 
-        let mut entries = manager.entries.write().await;
-        entries.remove(&file_id);
+        manager.entries.remove(&file_id).await;
     }
 
     Ok(())
