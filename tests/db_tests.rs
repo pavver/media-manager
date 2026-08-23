@@ -1,7 +1,8 @@
 use media_manager::{
-    MediaManager, MediaRegisterBuilder, MediaCategory, MediaSourceType,
-    delete_media_file, read_chunk
+    MediaCategory, MediaManager, MediaRegisterBuilder, MediaSourceType, delete_media_file,
+    read_chunk,
 };
+use sea_orm::ConnectionTrait;
 
 #[tokio::test]
 async fn test_builder_save_bytes_in_memory_sqlite() {
@@ -17,13 +18,17 @@ async fn test_builder_save_bytes_in_memory_sqlite() {
         .await
         .expect("Failed to initialize manager with memory DB");
 
-    let builder = MediaRegisterBuilder::new(manager.clone(), "test_bytes_123".to_string(), MediaCategory::Image)
-        .source_type(MediaSourceType::Chat)
-        .source_id("source_123".to_string());
+    let builder = MediaRegisterBuilder::new(
+        manager.clone(),
+        "test_bytes_123".to_string(),
+        MediaCategory::Image,
+    )
+    .source_type(MediaSourceType::Chat)
+    .source_id("source_123".to_string());
 
     let entry_res = builder.save_bytes(vec![1, 2, 3, 4, 5]).await;
     assert!(entry_res.is_ok(), "Expected builder save_bytes to succeed");
-    
+
     let entry = entry_res.unwrap();
     assert_eq!(entry.file_id, "test_bytes_123");
     assert_eq!(entry.total_size, 5);
@@ -49,7 +54,7 @@ async fn test_builder_register_local_file_in_memory_sqlite() {
 
     let temp_dir = std::env::temp_dir().join("media_manager_test_sqlite_memory_file");
     let _ = std::fs::create_dir_all(&temp_dir);
-    
+
     let test_file = temp_dir.join("existing_file.mp4");
     std::fs::write(&test_file, b"testdata12").unwrap();
 
@@ -57,14 +62,21 @@ async fn test_builder_register_local_file_in_memory_sqlite() {
         .await
         .expect("Failed to initialize manager with memory DB");
 
-    let builder = MediaRegisterBuilder::new(manager.clone(), "test_local_file".to_string(), MediaCategory::Video)
-        .source_type(MediaSourceType::Camera)
-        .source_id("camera_1".to_string())
-        .keep_forever(true);
+    let builder = MediaRegisterBuilder::new(
+        manager.clone(),
+        "test_local_file".to_string(),
+        MediaCategory::Video,
+    )
+    .source_type(MediaSourceType::Camera)
+    .source_id("camera_1".to_string())
+    .keep_forever(true);
 
     let entry_res = builder.register_local_file(test_file.clone()).await;
-    assert!(entry_res.is_ok(), "Expected builder register_local_file to succeed");
-    
+    assert!(
+        entry_res.is_ok(),
+        "Expected builder register_local_file to succeed"
+    );
+
     let entry = entry_res.unwrap();
     assert_eq!(entry.file_id, "test_local_file");
     assert_eq!(entry.total_size, 10);
@@ -102,34 +114,44 @@ async fn test_recursive_deletion_in_memory_sqlite() {
         .expect("Failed to initialize manager with memory DB");
 
     // Register thumbnail file in MediaManager
-    let thumb_entry = MediaRegisterBuilder::new(manager.clone(), "video_1_thumb".to_string(), MediaCategory::Image)
-        .source_type(MediaSourceType::Camera)
-        .source_id("camera_1".to_string())
-        .register_local_file(thumb_path.clone())
-        .await
-        .expect("Failed to register thumbnail file");
+    let thumb_entry = MediaRegisterBuilder::new(
+        manager.clone(),
+        "video_1_thumb".to_string(),
+        MediaCategory::Image,
+    )
+    .source_type(MediaSourceType::Camera)
+    .source_id("camera_1".to_string())
+    .register_local_file(thumb_path.clone())
+    .await
+    .expect("Failed to register thumbnail file");
 
     // Register screenshot file in MediaManager
-    let screen_entry = MediaRegisterBuilder::new(manager.clone(), "video_1_screen".to_string(), MediaCategory::Image)
-        .source_type(MediaSourceType::Camera)
-        .source_id("camera_1".to_string())
-        .register_local_file(screen_path.clone())
-        .await
-        .expect("Failed to register screenshot file");
+    let screen_entry = MediaRegisterBuilder::new(
+        manager.clone(),
+        "video_1_screen".to_string(),
+        MediaCategory::Image,
+    )
+    .source_type(MediaSourceType::Camera)
+    .source_id("camera_1".to_string())
+    .register_local_file(screen_path.clone())
+    .await
+    .expect("Failed to register screenshot file");
 
     // Register primary video with meta_json pointing to thumbnail and screenshot IDs
     let meta_json_val = serde_json::json!({
         "thumbnail_file_id": thumb_entry.file_id,
         "screenshot_file_id": screen_entry.file_id
-    }).to_string();
+    })
+    .to_string();
 
-    let video_entry = MediaRegisterBuilder::new(manager.clone(), "video_1".to_string(), MediaCategory::Video)
-        .source_type(MediaSourceType::Camera)
-        .source_id("camera_1".to_string())
-        .meta_json(meta_json_val)
-        .register_local_file(video_path.clone())
-        .await
-        .expect("Failed to register video file");
+    let video_entry =
+        MediaRegisterBuilder::new(manager.clone(), "video_1".to_string(), MediaCategory::Video)
+            .source_type(MediaSourceType::Camera)
+            .source_id("camera_1".to_string())
+            .meta_json(meta_json_val)
+            .register_local_file(video_path.clone())
+            .await
+            .expect("Failed to register video file");
 
     // Assert files exist on disk before deletion
     assert!(video_path.exists());
@@ -142,8 +164,14 @@ async fn test_recursive_deletion_in_memory_sqlite() {
 
     // Verify all associated files on disk are physically deleted!
     assert!(!video_path.exists(), "Primary video file should be deleted");
-    assert!(!thumb_path.exists(), "Associated thumbnail file should be deleted recursively");
-    assert!(!screen_path.exists(), "Associated screenshot file should be deleted recursively");
+    assert!(
+        !thumb_path.exists(),
+        "Associated thumbnail file should be deleted recursively"
+    );
+    assert!(
+        !screen_path.exists(),
+        "Associated screenshot file should be deleted recursively"
+    );
 
     // Verify database entries are deleted
     assert!(manager.get_or_load_entry("video_1").await.is_none());
@@ -167,10 +195,14 @@ async fn test_read_chunk_in_memory_sqlite() {
         .expect("Failed to initialize manager with memory DB");
 
     // Save test bytes "hello world" (11 bytes)
-    let entry = MediaRegisterBuilder::new(manager.clone(), "test_read".to_string(), MediaCategory::Document)
-        .save_bytes(b"hello world".to_vec())
-        .await
-        .expect("Failed to save bytes");
+    let entry = MediaRegisterBuilder::new(
+        manager.clone(),
+        "test_read".to_string(),
+        MediaCategory::Document,
+    )
+    .save_bytes(b"hello world".to_vec())
+    .await
+    .expect("Failed to save bytes");
 
     // Read full file
     let chunk_full = read_chunk(manager.clone(), "test_read".to_string(), 0, 20).await;
@@ -205,10 +237,11 @@ async fn test_ram_gc_inactivity_timeout() {
         .expect("Failed to initialize manager");
 
     // Starts GC because item is inserted in entries RAM map
-    let entry = MediaRegisterBuilder::new(manager.clone(), "test_gc".to_string(), MediaCategory::Image)
-        .save_bytes(b"data".to_vec())
-        .await
-        .expect("Failed to save bytes");
+    let entry =
+        MediaRegisterBuilder::new(manager.clone(), "test_gc".to_string(), MediaCategory::Image)
+            .save_bytes(b"data".to_vec())
+            .await
+            .expect("Failed to save bytes");
 
     // 1. Verify entry is present
     assert!(manager.get_cached_entry("test_gc").await.is_some());
@@ -218,7 +251,7 @@ async fn test_ram_gc_inactivity_timeout() {
 
     // 3. Pause tokio time to virtually control GC sleep cycle without blocking
     tokio::time::pause();
-    
+
     // Advance time by 20 seconds to trigger background GC sleep wakeup
     tokio::time::advance(tokio::time::Duration::from_secs(20)).await;
 
@@ -228,7 +261,10 @@ async fn test_ram_gc_inactivity_timeout() {
 
     // 4. Verify the entry has been evicted
     let cached = manager.entries.get_all().await;
-    assert!(cached.get("test_gc").is_none(), "Should be evicted from RAM cache");
+    assert!(
+        !cached.contains_key("test_gc"),
+        "Should be evicted from RAM cache"
+    );
 
     // 5. Verify GC suspended itself since RAM cache became empty
     assert!(!manager.entries.is_gc_active(), "GC should suspend");
@@ -237,4 +273,137 @@ async fn test_ram_gc_inactivity_timeout() {
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 
+#[tokio::test]
+async fn test_live_recording_flow_and_streaming() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
 
+    let temp_dir = std::env::temp_dir().join("media_manager_test_live_rec");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager");
+
+    let rec_id = "live_test_rec_1".to_string();
+    let file_path = manager
+        .start_live_recording(
+            rec_id.clone(),
+            MediaCategory::Video,
+            MediaSourceType::Camera,
+            Some("cam_1".to_string()),
+            Some("mp4".to_string()),
+        )
+        .await
+        .expect("start_live_recording failed");
+
+    assert!(file_path.ends_with("live_test_rec_1.mp4"));
+
+    // Check entry is registered as recording
+    let entry = manager
+        .get_cached_entry(&rec_id)
+        .await
+        .expect("Entry should be in cache");
+    assert!(entry.is_recording);
+    assert!(!entry.is_fully_loaded);
+
+    // Simulate appending data
+    tokio::fs::write(&file_path, b"moov_header_chunk")
+        .await
+        .expect("write failed");
+    manager.notify_bytes_written(&rec_id, 17).await;
+
+    let updated = manager
+        .get_cached_entry(&rec_id)
+        .await
+        .expect("Entry should be in cache");
+    assert_eq!(updated.total_size, 17);
+
+    // Finalize recording
+    let finished = manager
+        .finish_live_recording(&rec_id, 17, None)
+        .await
+        .expect("finish_live_recording failed");
+
+    assert!(!finished.is_recording);
+    assert!(finished.is_fully_loaded);
+    assert_eq!(finished.total_size, 17);
+
+    let _ = std::fs::remove_file(file_path);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
+#[tokio::test]
+async fn test_crash_recovery_for_interrupted_recordings() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_recovery");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let test_file = temp_dir.join("interrupted_video.mp4");
+    let test_data = b"valid_fmp4_data_before_power_loss";
+    tokio::fs::write(&test_file, test_data)
+        .await
+        .expect("Failed to write mock file");
+
+    let file_len = test_data.len() as u64;
+
+    // Manually insert an interrupted recording into the DB
+    {
+        let builder = db.get_database_backend();
+        let schema = sea_orm::Schema::new(builder);
+        let stmt_media =
+            schema.create_table_from_entity(media_manager::entities::media_entry::Entity);
+        let _ = db.execute(builder.build(&stmt_media)).await;
+        let stmt_ranges =
+            schema.create_table_from_entity(media_manager::entities::loaded_range::Entity);
+        let _ = db.execute(builder.build(&stmt_ranges)).await;
+
+        use sea_orm::{ActiveModelTrait, Set};
+        let interrupted_model = media_manager::entities::media_entry::ActiveModel {
+            file_id: Set("interrupted_1".to_string()),
+            url: Set(None),
+            file_path: Set(test_file.to_string_lossy().to_string()),
+            total_size: Set(0),
+            category: Set(MediaCategory::Video.to_u8()),
+            source_type: Set(MediaSourceType::Camera.to_u8()),
+            source_id: Set(Some("cam_test".to_string())),
+            created_at: Set(1000),
+            last_accessed_at: Set(1000),
+            keep_forever: Set(true),
+            is_fully_loaded: Set(false),
+            is_recording: Set(true),
+            meta_json: Set(None),
+        };
+        interrupted_model
+            .insert(&db)
+            .await
+            .expect("Failed to insert mock interrupted record");
+    }
+
+    // Now initialize manager (which triggers recover_incomplete_recordings)
+    let manager = MediaManager::init_with_connection(db.clone(), temp_dir.clone())
+        .await
+        .expect("Failed to init manager");
+
+    let recovered = manager
+        .get_or_load_entry("interrupted_1")
+        .await
+        .expect("Recovered entry should exist");
+
+    assert!(
+        !recovered.is_recording,
+        "Should not be in is_recording state after recovery"
+    );
+    assert!(recovered.is_fully_loaded, "Should be marked fully loaded");
+    assert_eq!(
+        recovered.total_size, file_len,
+        "Size should match actual file length on disk"
+    );
+
+    let _ = std::fs::remove_file(test_file);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}

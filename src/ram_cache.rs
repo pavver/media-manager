@@ -1,13 +1,19 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{RwLock, mpsc};
 
 use crate::types::{DownloadCommand, MediaCacheEntry};
 
 pub struct RamCache {
     pub(crate) entries: Arc<RwLock<HashMap<String, MediaCacheEntry>>>,
     pub(crate) gc_active: Arc<AtomicBool>,
+}
+
+impl Default for RamCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RamCache {
@@ -87,7 +93,11 @@ impl RamCache {
         &self,
         download_cancers: Arc<Mutex<HashMap<String, mpsc::Sender<DownloadCommand>>>>,
     ) {
-        if self.gc_active.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        if self
+            .gc_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
             let entries_clone = Arc::clone(&self.entries);
             let gc_active_clone = Arc::clone(&self.gc_active);
             let cancers_clone = Arc::clone(&download_cancers);
@@ -95,7 +105,7 @@ impl RamCache {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
-                    
+
                     let now = chrono::Utc::now().timestamp_millis() as u64;
                     let mut to_remove = Vec::new();
 
@@ -110,8 +120,11 @@ impl RamCache {
 
                         for (file_id, entry) in entries.iter() {
                             let is_downloading = cancers.contains_key(file_id);
-                            // If not currently downloading and last accessed more than 30 seconds ago
-                            if !is_downloading && (now - entry.last_accessed_at > 30_000) {
+                            // If not currently downloading, not currently recording, and last accessed more than 30 seconds ago
+                            if !is_downloading
+                                && !entry.is_recording
+                                && (now - entry.last_accessed_at > 30_000)
+                            {
                                 to_remove.push(file_id.clone());
                             }
                         }

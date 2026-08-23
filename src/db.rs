@@ -7,8 +7,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Notify, RwLock, mpsc};
 use uuid::Uuid;
 
-use crate::types::{DownloadCommand, MediaCacheEntry, MediaCategory, MediaSourceType, get_available_bytes_from};
 use crate::ram_cache::RamCache;
+use crate::types::{
+    DownloadCommand, MediaCacheEntry, MediaCategory, MediaSourceType, get_available_bytes_from,
+};
 
 pub struct MediaManager {
     pub(crate) data_dir: PathBuf,
@@ -47,6 +49,16 @@ impl MediaManager {
         let stmt_ranges = schema.create_table_from_entity(crate::entities::loaded_range::Entity);
         let _ = db.execute(builder.build(&stmt_ranges)).await;
 
+        // Ensure is_recording column exists on existing SQLite databases
+        if db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
+            let alter_stmt = sea_orm::Statement::from_string(
+                builder,
+                "ALTER TABLE media_entries ADD COLUMN is_recording BOOLEAN NOT NULL DEFAULT 0;"
+                    .to_string(),
+            );
+            let _ = db.execute(alter_stmt).await;
+        }
+
         let manager = Arc::new(Self {
             data_dir,
             db_conn: db,
@@ -57,6 +69,9 @@ impl MediaManager {
             local_port: Arc::new(RwLock::new(None)),
         });
 
+        // Reconcile and recover any interrupted recordings (e.g. after sudden power loss)
+        manager.recover_incomplete_recordings().await;
+
         let mut lock = MEDIA_MANAGER.write().await;
         *lock = Some(Arc::clone(&manager));
 
@@ -65,6 +80,58 @@ impl MediaManager {
 
     pub async fn get_global() -> Option<Arc<Self>> {
         MEDIA_MANAGER.read().await.as_ref().cloned()
+    }
+
+    /// Reconciles entries left in is_recording state after an unexpected termination (crash/power loss).
+    pub async fn recover_incomplete_recordings(&self) {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+        let stale_records = match crate::entities::media_entry::Entity::find()
+            .filter(crate::entities::media_entry::Column::IsRecording.eq(true))
+            .all(&self.db_conn)
+            .await
+        {
+            Ok(records) => records,
+            Err(_) => return,
+        };
+
+        for record in stale_records {
+            let path = PathBuf::from(&record.file_path);
+            if path.exists()
+                && let Ok(meta) = tokio::fs::metadata(&path).await
+            {
+                let len = meta.len();
+                if len > 0 {
+                    let file_id = record.file_id.clone();
+                    let mut active: crate::entities::media_entry::ActiveModel = record.into();
+                    active.is_recording = Set(false);
+                    active.is_fully_loaded = Set(true);
+                    active.total_size = Set(len as i64);
+                    active.last_accessed_at = Set(chrono::Utc::now().timestamp_millis());
+                    let _ = active.update(&self.db_conn).await;
+
+                    let _ = crate::entities::loaded_range::Entity::delete_many()
+                        .filter(crate::entities::loaded_range::Column::FileId.eq(file_id.clone()))
+                        .exec(&self.db_conn)
+                        .await;
+
+                    let range = crate::entities::loaded_range::ActiveModel {
+                        file_id: Set(file_id),
+                        start_offset: Set(0),
+                        end_offset: Set(len as i64),
+                    };
+                    let _ = crate::entities::loaded_range::Entity::insert(range)
+                        .exec(&self.db_conn)
+                        .await;
+                    continue;
+                }
+            }
+
+            // Cleanup invalid/empty interrupted record
+            let _ = crate::entities::media_entry::Entity::delete_by_id(record.file_id)
+                .exec(&self.db_conn)
+                .await;
+        }
     }
 
     /// Retrieve entry strictly from RAM cache and update its last_accessed_at timestamp
@@ -109,6 +176,7 @@ impl MediaManager {
             last_accessed_at: db_entry.last_accessed_at as u64,
             keep_forever: db_entry.keep_forever,
             is_fully_loaded: db_entry.is_fully_loaded,
+            is_recording: db_entry.is_recording,
             meta_json: db_entry.meta_json,
             loaded_ranges,
         };
@@ -116,7 +184,13 @@ impl MediaManager {
         entry.last_accessed_at = chrono::Utc::now().timestamp_millis() as u64;
         self.save_metadata_only(&entry).await;
 
-        self.entries.insert(file_id.to_string(), entry.clone(), self.download_cancers.clone()).await;
+        self.entries
+            .insert(
+                file_id.to_string(),
+                entry.clone(),
+                self.download_cancers.clone(),
+            )
+            .await;
 
         Some(entry)
     }
@@ -137,6 +211,7 @@ impl MediaManager {
             last_accessed_at: Set(entry.last_accessed_at as i64),
             keep_forever: Set(entry.keep_forever),
             is_fully_loaded: Set(entry.is_fully_loaded),
+            is_recording: Set(entry.is_recording),
             meta_json: Set(entry.meta_json.clone()),
         };
 
@@ -156,6 +231,7 @@ impl MediaManager {
                     crate::entities::media_entry::Column::LastAccessedAt,
                     crate::entities::media_entry::Column::KeepForever,
                     crate::entities::media_entry::Column::IsFullyLoaded,
+                    crate::entities::media_entry::Column::IsRecording,
                     crate::entities::media_entry::Column::MetaJson,
                 ])
                 .to_owned(),
@@ -166,7 +242,13 @@ impl MediaManager {
 
     pub(crate) async fn save_entry_to_db(&self, entry: &MediaCacheEntry) {
         self.save_metadata_only(entry).await;
-        self.entries.insert(entry.file_id.clone(), entry.clone(), self.download_cancers.clone()).await;
+        self.entries
+            .insert(
+                entry.file_id.clone(),
+                entry.clone(),
+                self.download_cancers.clone(),
+            )
+            .await;
 
         use sea_orm::ActiveValue::Set;
         use sea_orm::ColumnTrait;
@@ -195,6 +277,109 @@ impl MediaManager {
         }
     }
 
+    /// Allocates storage and registers an in-progress live recording.
+    pub async fn start_live_recording(
+        &self,
+        file_id: String,
+        category: MediaCategory,
+        source_type: MediaSourceType,
+        source_id: Option<String>,
+        extension: Option<String>,
+    ) -> Result<PathBuf, String> {
+        let ext = extension.unwrap_or_else(|| "mp4".to_string());
+        let file_path = self.data_dir.join(format!("{}.{}", file_id, ext));
+
+        if let Some(parent) = file_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Failed to create recording directory: {}", e))?;
+        }
+
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let entry = MediaCacheEntry {
+            file_id: file_id.clone(),
+            url: None,
+            file_path: file_path.to_string_lossy().to_string(),
+            total_size: 0,
+            category,
+            source_type,
+            source_id,
+            created_at: now,
+            last_accessed_at: now,
+            keep_forever: true,
+            is_fully_loaded: false,
+            is_recording: true,
+            meta_json: None,
+            loaded_ranges: Vec::new(),
+        };
+
+        self.save_metadata_only(&entry).await;
+        self.entries
+            .insert(file_id, entry, self.download_cancers.clone())
+            .await;
+
+        Ok(file_path)
+    }
+
+    /// Notifies readers about new bytes written to an active recording.
+    pub async fn notify_bytes_written(&self, file_id: &str, current_size: u64) {
+        {
+            let mut lock = self.entries.entries.write().await;
+            if let Some(entry) = lock.get_mut(file_id) {
+                entry.total_size = current_size;
+                entry.loaded_ranges = vec![(0, current_size)];
+                entry.last_accessed_at = chrono::Utc::now().timestamp_millis() as u64;
+            }
+        }
+
+        let notifier = {
+            let lock = self.write_notifiers.lock().unwrap();
+            lock.get(file_id).cloned()
+        };
+
+        if let Some(notif) = notifier {
+            notif.notify_waiters();
+        }
+    }
+
+    /// Finalizes an active live recording with final metadata and saves to database.
+    pub async fn finish_live_recording(
+        &self,
+        file_id: &str,
+        final_size: u64,
+        meta_json: Option<String>,
+    ) -> Result<MediaCacheEntry, String> {
+        let mut entry = match self.entries.get(file_id).await {
+            Some(e) => e,
+            None => self
+                .get_or_load_entry(file_id)
+                .await
+                .ok_or_else(|| format!("Recording entry not found: {}", file_id))?,
+        };
+
+        entry.is_recording = false;
+        entry.is_fully_loaded = true;
+        entry.total_size = final_size;
+        entry.loaded_ranges = vec![(0, final_size)];
+        entry.last_accessed_at = chrono::Utc::now().timestamp_millis() as u64;
+        if meta_json.is_some() {
+            entry.meta_json = meta_json;
+        }
+
+        self.save_entry_to_db(&entry).await;
+
+        let notifier = {
+            let lock = self.write_notifiers.lock().unwrap();
+            lock.get(file_id).cloned()
+        };
+
+        if let Some(notif) = notifier {
+            notif.notify_waiters();
+        }
+
+        Ok(entry)
+    }
+
     pub async fn evict_from_ram(&self, file_id: &str) {
         let is_downloading = {
             let cancers = self.download_cancers.lock().unwrap();
@@ -207,8 +392,15 @@ impl MediaManager {
     }
 
     /// Reads a downloaded chunk of a file. Returns empty vector if the requested chunk offset is not yet downloaded.
-    pub async fn read_chunk(&self, file_id: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
-        let entry = self.get_or_load_entry(file_id).await
+    pub async fn read_chunk(
+        &self,
+        file_id: &str,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, String> {
+        let entry = self
+            .get_or_load_entry(file_id)
+            .await
             .ok_or_else(|| format!("Media file not found: {}", file_id))?;
 
         if offset >= entry.total_size {

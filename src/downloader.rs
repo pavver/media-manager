@@ -45,6 +45,7 @@ pub async fn start_download(
             last_accessed_at: chrono::Utc::now().timestamp_millis() as u64,
             keep_forever,
             is_fully_loaded: false,
+            is_recording: false,
             meta_json: None,
             loaded_ranges: Vec::new(),
         },
@@ -86,47 +87,40 @@ pub async fn start_download(
             None
         };
 
-        if let (Some(url_str), Some(http)) = (&entry.url, &http_client) {
-            if total_size == 0 {
-                // Try HEAD request
-                if let Ok(res) = http.head(url_str).send().await {
-                    if let Some(len) = res
-                        .headers()
-                        .get(reqwest::header::CONTENT_LENGTH)
-                        .and_then(|h| h.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        total_size = len;
-                    }
-                }
-
-                // Try GET Range bytes=0-0 fallback
-                if total_size == 0 {
-                    if let Ok(res) = http.get(url_str).header("Range", "bytes=0-0").send().await {
-                        if let Some(content_range) =
-                            res.headers().get(reqwest::header::CONTENT_RANGE)
-                        {
-                            if let Some(cr_str) = content_range.to_str().ok() {
-                                if let Some(slash_idx) = cr_str.rfind('/') {
-                                    if let Ok(len) = cr_str[slash_idx + 1..].parse::<u64>() {
-                                        total_size = len;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if total_size == 0 {
-                    manager_clone
-                        .notify_failed(file_id_clone, "Unknown content size".to_string())
-                        .await;
-                    return;
-                }
-
-                entry.total_size = total_size;
-                manager_clone.save_metadata_only(&entry).await;
+        if let (Some(url_str), Some(http)) = (&entry.url, &http_client)
+            && total_size == 0
+        {
+            // Try HEAD request
+            if let Ok(res) = http.head(url_str).send().await
+                && let Some(len) = res
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+            {
+                total_size = len;
             }
+
+            // Try GET Range bytes=0-0 fallback
+            if total_size == 0
+                && let Ok(res) = http.get(url_str).header("Range", "bytes=0-0").send().await
+                && let Some(content_range) = res.headers().get(reqwest::header::CONTENT_RANGE)
+                && let Ok(cr_str) = content_range.to_str()
+                && let Some(slash_idx) = cr_str.rfind('/')
+                && let Ok(len) = cr_str[slash_idx + 1..].parse::<u64>()
+            {
+                total_size = len;
+            }
+
+            if total_size == 0 {
+                manager_clone
+                    .notify_failed(file_id_clone, "Unknown content size".to_string())
+                    .await;
+                return;
+            }
+
+            entry.total_size = total_size;
+            manager_clone.save_metadata_only(&entry).await;
         }
 
         // Open/create file

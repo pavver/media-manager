@@ -64,7 +64,7 @@ impl MediaRegisterBuilder {
         let metadata = tokio::fs::metadata(&file_path)
             .await
             .map_err(|e| format!("Failed to read file metadata: {}", e))?;
-        
+
         let total_size = metadata.len();
 
         let entry = MediaCacheEntry {
@@ -79,13 +79,21 @@ impl MediaRegisterBuilder {
             last_accessed_at: chrono::Utc::now().timestamp_millis() as u64,
             keep_forever: self.keep_forever,
             is_fully_loaded: true,
+            is_recording: false,
             meta_json: self.meta_json,
             loaded_ranges: vec![(0, total_size)],
         };
 
         self.manager.save_entry_to_db(&entry).await;
 
-        self.manager.entries.insert(self.file_id.clone(), entry.clone(), self.manager.download_cancers.clone()).await;
+        self.manager
+            .entries
+            .insert(
+                self.file_id.clone(),
+                entry.clone(),
+                self.manager.download_cancers.clone(),
+            )
+            .await;
 
         Ok(entry)
     }
@@ -115,13 +123,21 @@ impl MediaRegisterBuilder {
             last_accessed_at: chrono::Utc::now().timestamp_millis() as u64,
             keep_forever: self.keep_forever,
             is_fully_loaded: true,
+            is_recording: false,
             meta_json: self.meta_json,
             loaded_ranges: vec![(0, total_size)],
         };
 
         self.manager.save_entry_to_db(&entry).await;
 
-        self.manager.entries.insert(self.file_id.clone(), entry.clone(), self.manager.download_cancers.clone()).await;
+        self.manager
+            .entries
+            .insert(
+                self.file_id.clone(),
+                entry.clone(),
+                self.manager.download_cancers.clone(),
+            )
+            .await;
 
         Ok(entry)
     }
