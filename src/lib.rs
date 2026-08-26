@@ -87,7 +87,12 @@ pub async fn delete_media_file(manager: Arc<MediaManager>, file_id: String) -> R
             let _ = tokio::fs::remove_file(path).await;
         }
 
-        use sea_orm::EntityTrait;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let _ = crate::entities::loaded_range::Entity::delete_many()
+            .filter(crate::entities::loaded_range::Column::FileId.eq(file_id.clone()))
+            .exec(&manager.db_conn)
+            .await;
+
         let _ = crate::entities::media_entry::Entity::delete_by_id(file_id.clone())
             .exec(&manager.db_conn)
             .await;
@@ -96,6 +101,17 @@ pub async fn delete_media_file(manager: Arc<MediaManager>, file_id: String) -> R
     }
 
     Ok(())
+}
+
+pub async fn list_media_entries_by_source(
+    manager: Arc<MediaManager>,
+    source_type: MediaSourceType,
+    source_id: Option<&str>,
+    category: Option<MediaCategory>,
+) -> Result<Vec<MediaCacheEntry>, String> {
+    manager
+        .list_entries_by_source(source_type, source_id, category)
+        .await
 }
 
 pub async fn watch_downloads(

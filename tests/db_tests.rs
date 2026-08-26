@@ -357,10 +357,10 @@ async fn test_crash_recovery_for_interrupted_recordings() {
         let schema = sea_orm::Schema::new(builder);
         let stmt_media =
             schema.create_table_from_entity(media_manager::entities::media_entry::Entity);
-        let _ = db.execute(builder.build(&stmt_media)).await;
+        let _ = db.execute(&stmt_media).await;
         let stmt_ranges =
             schema.create_table_from_entity(media_manager::entities::loaded_range::Entity);
-        let _ = db.execute(builder.build(&stmt_ranges)).await;
+        let _ = db.execute(&stmt_ranges).await;
 
         use sea_orm::{ActiveModelTrait, Set};
         let interrupted_model = media_manager::entities::media_entry::ActiveModel {
@@ -405,5 +405,98 @@ async fn test_crash_recovery_for_interrupted_recordings() {
     );
 
     let _ = std::fs::remove_file(test_file);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
+#[tokio::test]
+async fn test_list_entries_by_source_filter_and_order() {
+    let db = sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .expect("Failed to create in-memory SQLite database");
+
+    let temp_dir = std::env::temp_dir().join("media_manager_test_list_entries");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let manager = MediaManager::init_with_connection(db, temp_dir.clone())
+        .await
+        .expect("Failed to initialize manager with memory DB");
+
+    // Add entry for camera 1 (Video)
+    let _ = MediaRegisterBuilder::new(
+        manager.clone(),
+        "video_cam1_1".to_string(),
+        MediaCategory::Video,
+    )
+    .source_type(MediaSourceType::Camera)
+    .source_id("cam1".to_string())
+    .save_bytes(vec![1, 2, 3])
+    .await
+    .expect("Save failed");
+
+    // Add another entry for camera 1 (Image/Thumb)
+    let _ = MediaRegisterBuilder::new(
+        manager.clone(),
+        "thumb_cam1_1".to_string(),
+        MediaCategory::Image,
+    )
+    .source_type(MediaSourceType::Camera)
+    .source_id("cam1".to_string())
+    .save_bytes(vec![4, 5])
+    .await
+    .expect("Save failed");
+
+    // Add entry for camera 2 (Video)
+    let _ = MediaRegisterBuilder::new(
+        manager.clone(),
+        "video_cam2_1".to_string(),
+        MediaCategory::Video,
+    )
+    .source_type(MediaSourceType::Camera)
+    .source_id("cam2".to_string())
+    .save_bytes(vec![6, 7, 8])
+    .await
+    .expect("Save failed");
+
+    // Add entry for chat 1 (Video)
+    let _ = MediaRegisterBuilder::new(
+        manager.clone(),
+        "video_chat1".to_string(),
+        MediaCategory::Video,
+    )
+    .source_type(MediaSourceType::Chat)
+    .source_id("chat1".to_string())
+    .save_bytes(vec![9])
+    .await
+    .expect("Save failed");
+
+    // 1. List all camera videos
+    let cam_videos = manager
+        .list_entries_by_source(MediaSourceType::Camera, None, Some(MediaCategory::Video))
+        .await
+        .expect("Query failed");
+    assert_eq!(cam_videos.len(), 2);
+    let ids: Vec<_> = cam_videos.iter().map(|e| e.file_id.as_str()).collect();
+    assert!(ids.contains(&"video_cam1_1"));
+    assert!(ids.contains(&"video_cam2_1"));
+
+    // 2. List cam1 videos only
+    let cam1_videos = manager
+        .list_entries_by_source(
+            MediaSourceType::Camera,
+            Some("cam1"),
+            Some(MediaCategory::Video),
+        )
+        .await
+        .expect("Query failed");
+    assert_eq!(cam1_videos.len(), 1);
+    assert_eq!(cam1_videos[0].file_id, "video_cam1_1");
+
+    // 3. List all cam1 entries (Video + Image)
+    let cam1_all = manager
+        .list_entries_by_source(MediaSourceType::Camera, Some("cam1"), None)
+        .await
+        .expect("Query failed");
+    assert_eq!(cam1_all.len(), 2);
+
     let _ = std::fs::remove_dir_all(temp_dir);
 }

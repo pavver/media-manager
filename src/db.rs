@@ -44,20 +44,10 @@ impl MediaManager {
         let schema = sea_orm::Schema::new(builder);
 
         let stmt_media = schema.create_table_from_entity(crate::entities::media_entry::Entity);
-        let _ = db.execute(builder.build(&stmt_media)).await;
+        let _ = db.execute(&stmt_media).await;
 
         let stmt_ranges = schema.create_table_from_entity(crate::entities::loaded_range::Entity);
-        let _ = db.execute(builder.build(&stmt_ranges)).await;
-
-        // Ensure is_recording column exists on existing SQLite databases
-        if db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
-            let alter_stmt = sea_orm::Statement::from_string(
-                builder,
-                "ALTER TABLE media_entries ADD COLUMN is_recording BOOLEAN NOT NULL DEFAULT 0;"
-                    .to_string(),
-            );
-            let _ = db.execute(alter_stmt).await;
-        }
+        let _ = db.execute(&stmt_ranges).await;
 
         let manager = Arc::new(Self {
             data_dir,
@@ -435,5 +425,57 @@ impl MediaManager {
             .map_err(|e| format!("Failed to read media chunk: {}", e))?;
 
         Ok(buffer)
+    }
+
+    /// Lists media entries filtered by source type, optional source ID, and optional category.
+    pub async fn list_entries_by_source(
+        &self,
+        source_type: MediaSourceType,
+        source_id: Option<&str>,
+        category: Option<MediaCategory>,
+    ) -> Result<Vec<MediaCacheEntry>, String> {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+
+        let mut query = crate::entities::media_entry::Entity::find()
+            .filter(crate::entities::media_entry::Column::SourceType.eq(source_type.to_u8()));
+
+        if let Some(src_id) = source_id {
+            query = query.filter(crate::entities::media_entry::Column::SourceId.eq(src_id));
+        }
+
+        if let Some(cat) = category {
+            query = query.filter(crate::entities::media_entry::Column::Category.eq(cat.to_u8()));
+        }
+
+        query = query.order_by_desc(crate::entities::media_entry::Column::CreatedAt);
+
+        let records = query
+            .all(&self.db_conn)
+            .await
+            .map_err(|e| format!("Failed to query media entries: {}", e))?;
+
+        let mut result = Vec::with_capacity(records.len());
+        for rec in records {
+            let cat = MediaCategory::from_u8(rec.category);
+            let st = MediaSourceType::from_u8(rec.source_type);
+            result.push(MediaCacheEntry {
+                file_id: rec.file_id,
+                url: rec.url,
+                file_path: rec.file_path,
+                total_size: rec.total_size as u64,
+                category: cat,
+                source_type: st,
+                source_id: rec.source_id,
+                created_at: rec.created_at as u64,
+                last_accessed_at: rec.last_accessed_at as u64,
+                keep_forever: rec.keep_forever,
+                is_fully_loaded: rec.is_fully_loaded,
+                is_recording: rec.is_recording,
+                meta_json: rec.meta_json,
+                loaded_ranges: Vec::new(),
+            });
+        }
+
+        Ok(result)
     }
 }

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 notifiapp-protocol = { path = "../notifiapp-protocol" }
 tokio = { version = "1.52.3", features = ["full", "test-util"] }
-sea-orm = { version = "1.1.20", features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-mysql", "sqlx-postgres", "macros", "with-chrono", "with-uuid", "with-json"] }
+sea-orm = { version = "2.0.1", features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-mysql", "sqlx-postgres", "macros", "with-chrono", "with-uuid", "with-json"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
 uuid = { version = "1.23.4", features = ["serde", "v4"] }
 serde = { version = "1.0.228", features = ["derive"] }
