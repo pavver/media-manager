@@ -355,3 +355,36 @@ async fn unknown_sources_are_refused() {
     assert!(matches!(fetched, Err(Error::UnknownSource(name)) if name == "nowhere"));
     assert!(store.list(&ListQuery::default()).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_recording_has_no_gaps_and_a_locked_one_is_never_lost() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let mut writer = store
+        .record(FileAttrs::default(), CopyKind::Sole)
+        .await
+        .unwrap();
+    writer.write(b"abc").await.unwrap();
+    assert!(matches!(
+        writer.write_at(5, b"x").await,
+        Err(Error::NotAtEnd(3))
+    ));
+    assert!(matches!(
+        writer.write_at(0, b"x").await,
+        Err(Error::NotAtEnd(3))
+    ));
+    writer.write(b"def").await.unwrap();
+    assert_eq!(writer.finish().await.unwrap().size, Some(6));
+
+    let mut empty = store
+        .record(FileAttrs::default(), CopyKind::Sole)
+        .await
+        .unwrap();
+    let id = empty.id();
+    store.set_locked(id, true).await.unwrap();
+    drop(empty);
+    let info = wait_until(&store, id, |i| i.state == FileState::Complete).await;
+    assert_eq!(info.size, Some(0));
+    store.set_locked(id, false).await.unwrap();
+    store.remove(id).await.unwrap();
+}

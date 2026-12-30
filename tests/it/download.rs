@@ -340,3 +340,60 @@ async fn two_readers_far_apart_both_get_ahead() {
         source.opened().len()
     );
 }
+
+#[tokio::test]
+async fn asking_for_the_size_does_not_wait_for_a_free_slot() {
+    let dir = TempDir::new().unwrap();
+    let config = media_manager::DownloadConfig {
+        parallel: 0,
+        ..Default::default()
+    };
+    let builder = builder(dir.path())
+        .await
+        .source("fake", Fake::new(content(MB)));
+    let store = builder.downloads(config).build().await.unwrap();
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let mut reader = store.read(info.id, ..).await.unwrap();
+    let size = tokio::time::timeout(Duration::from_secs(5), reader.size()).await;
+    assert_eq!(
+        size.expect("it waited for a slot").unwrap(),
+        Some(MB as u64)
+    );
+}
+
+#[tokio::test]
+async fn resuming_right_after_an_abandoned_pause_goes_on() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(2 * MB));
+    source.allow(MB);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
+    for patience in [50, 100, 200, 400, 800] {
+        let patience = Duration::from_micros(patience);
+        drop(tokio::time::timeout(patience, store.pause(info.id)).await);
+        store.resume(info.id).await.unwrap();
+    }
+    source.allow(usize::MAX);
+    wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+}
+
+#[tokio::test]
+async fn a_retried_download_goes_on_after_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let refuse = Fault::Refuse(SourceError::Permanent("no".into()));
+    let source = Fake::new(content(MB)).fault(refuse);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    wait_until(&store, info.id, |i| i.state == FileState::Failed).await;
+    source.allow(0);
+    store.resume(info.id).await.unwrap();
+    while source.opened().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    store.close().await;
+    source.allow(usize::MAX);
+    let builder = builder(dir.path()).await.source("fake", source.clone());
+    let store = builder.auto_resume(true).build().await.unwrap();
+    wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+}

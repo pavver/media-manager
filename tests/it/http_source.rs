@@ -34,6 +34,14 @@ async fn serve() -> String {
                 Body::from_stream(futures_util::stream::iter(pieces))
             }),
         )
+        .route(
+            "/nameless",
+            get(|request: Request| async move {
+                let mut response = ranged(request.headers(), "\"a\"");
+                response.headers_mut().remove(header::ETAG);
+                response
+            }),
+        )
         .route("/empty", get(|| async { "" }))
         .route("/gone", get(|| async { StatusCode::NOT_FOUND }))
         .route("/busy", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
@@ -126,6 +134,19 @@ async fn an_answer_that_is_not_the_asked_range_is_refused() {
         Err(SourceError::Changed)
     );
     assert_eq!(open("plain", None).await, Err(SourceError::Changed));
+    // Without a named version, another size still gives the change away.
+    let version = source
+        .probe(&format!("{base}/nameless"))
+        .await
+        .unwrap()
+        .version;
+    open("nameless", version.as_deref()).await.unwrap();
+    assert_eq!(
+        open("nameless", Some("size 5")).await,
+        Err(SourceError::Changed)
+    );
+    // The server has checked the version and does not repeat it.
+    open("nameless", Some("\"a\"")).await.unwrap();
 }
 
 #[tokio::test]

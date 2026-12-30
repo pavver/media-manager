@@ -9,6 +9,8 @@ mod types;
 
 #[cfg(feature = "store")]
 mod error;
+#[cfg(feature = "http")]
+pub mod http;
 #[cfg(feature = "store")]
 pub mod source;
 #[cfg(feature = "store")]

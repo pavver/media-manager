@@ -15,6 +15,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 const MAX_REDIRECTS: usize = 10;
+const WEAK: &str = "W/";
+const SIZE_VERSION: &str = "size ";
 
 #[derive(Clone, Debug)]
 pub struct HttpConfig {
@@ -135,10 +137,13 @@ impl Source for HttpSource {
         expected: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         let mut headers = HeaderMap::new();
+        let mut validated = false;
         if let Some(range) = range {
             headers = range_header(&format!("bytes={}-{}", range.start, range.end - 1))?;
-            if let Some(Ok(expected)) = expected.map(str::parse) {
-                headers.insert(IF_RANGE, expected);
+            let known = expected.filter(|version| is_validator(version));
+            if let Some(Ok(known)) = known.map(str::parse) {
+                headers.insert(IF_RANGE, known);
+                validated = true;
             }
         }
         let response = self.get(key, headers).await?;
@@ -150,11 +155,14 @@ impl Source for HttpSource {
             }
             Some(_) if status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE => false,
             None if status == StatusCode::OK => true,
-            // The probe of an empty file is answered with 416 by some servers, 200 by others.
             _ => return Err(bad_status(status)),
         };
-        let found = version(response.headers());
-        if !is_expected || (expected.is_some() && found.as_deref() != expected) {
+        let headers = response.headers();
+        // A server that has checked `If-Range` may leave the version out of its answer.
+        let is_same = (validated && named_version(headers).is_none())
+            || expected.is_none()
+            || version(headers).as_deref() == expected;
+        if !is_expected || !is_same {
             return Err(SourceError::Changed);
         }
         Ok(limited(response, self.max_size))
@@ -222,11 +230,26 @@ fn unsatisfied_size(headers: &HeaderMap) -> Option<u64> {
     value.trim().strip_prefix("bytes */")?.trim().parse().ok()
 }
 
-/// A strong ETag, or the date when there is none; a weak one does not promise equal bytes.
+/// What tells one content from another: the version the server names, or at least the size, so that
+/// ranges of two different files are not put together.
 fn version(headers: &HeaderMap) -> Option<String> {
-    text(headers, ETAG)
-        .filter(|tag| !tag.starts_with("W/"))
-        .or_else(|| text(headers, LAST_MODIFIED))
+    let size = || match content_range(headers) {
+        Some((_, size)) => size,
+        None => number(headers, CONTENT_LENGTH),
+    };
+    named_version(headers).or_else(|| size().map(|size| format!("{SIZE_VERSION}{size}")))
+}
+
+/// A strong ETag, the date, or a weak ETag, which does not promise equal bytes.
+fn named_version(headers: &HeaderMap) -> Option<String> {
+    let tag = text(headers, ETAG);
+    let strong = tag.clone().filter(|tag| !tag.starts_with(WEAK));
+    strong.or_else(|| text(headers, LAST_MODIFIED)).or(tag)
+}
+
+/// Whether the version can be sent in `If-Range`.
+fn is_validator(version: &str) -> bool {
+    !version.starts_with(WEAK) && !version.starts_with(SIZE_VERSION)
 }
 
 fn check_url(url: &Url, allow_private: bool) -> Result<(), SourceError> {

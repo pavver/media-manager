@@ -6,6 +6,9 @@ mod crash;
 mod databases;
 mod download;
 mod files;
+#[cfg(feature = "http")]
+mod http_answer;
 mod http_source;
 mod recovery;
+mod stress;
 mod support;

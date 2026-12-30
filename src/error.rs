@@ -34,6 +34,12 @@ pub enum Error {
     NotWritable(FileId),
     #[error("the policy uses custom criteria, but the store has none")]
     NoCriteria,
+    #[error("the policy has two rules named {0:?}")]
+    DuplicateRule(String),
+    #[error("a recording can only be continued at its end, byte {0}")]
+    NotAtEnd(u64),
+    #[error("the file is gone from the disk")]
+    Missing,
     #[error("another process uses the store at {0}")]
     InUse(PathBuf),
     #[error("{dir} does not belong to this database: {reason}")]

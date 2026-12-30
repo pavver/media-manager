@@ -276,3 +276,44 @@ fn a_policy_survives_json_and_defaults_are_safe() {
     let again = serde_json::to_string(&policy).unwrap();
     assert_eq!(serde_json::from_str::<Policy>(&again).unwrap(), policy);
 }
+
+#[test]
+fn a_derived_file_under_guard_protects_its_parent() {
+    let mut files = [file(10), child(9, 10)];
+    files[1].accessed_at = NOW;
+    let mut rule = all(Trigger::Age(days(10)), &[]);
+    rule.guard.min_idle = days(1);
+    assert!(deleted(vec![rule], &files).is_empty());
+}
+
+#[test]
+fn files_that_take_no_space_are_not_deleted_for_space() {
+    let mut files = [file(1), file(2), file(3)];
+    files[2].loaded = 0;
+    let bytes = all(Trigger::TotalBytes(10), &[OrderBy::Oldest]);
+    assert_eq!(deleted(vec![bytes], &files), [2]);
+    let count = all(Trigger::Count(2), &[OrderBy::Oldest]);
+    assert_eq!(deleted(vec![count], &files), [3]);
+}
+
+#[cfg(feature = "store")]
+#[test]
+fn a_file_that_changed_since_the_plan_is_spared() {
+    let chosen = |rule: &Rule, group: &[FileInfo]| still_chosen(rule, group, NOW, None);
+    let rule = rule(
+        Filter::State(FileState::Partial),
+        Trigger::Age(days(1)),
+        &[],
+    );
+    let mut upload = file(5);
+    upload.state = FileState::Partial;
+    assert!(chosen(&rule, std::slice::from_ref(&upload)));
+    let mut sole_child = child(1, 5);
+    sole_child.sole_copy = true;
+    assert!(!chosen(&rule, &[upload.clone(), sole_child]));
+    let mut kept = upload.clone();
+    kept.sole_copy = true;
+    assert!(!chosen(&rule, &[kept]));
+    upload.state = FileState::Complete;
+    assert!(!chosen(&rule, &[upload]));
+}

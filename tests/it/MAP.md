@@ -7,7 +7,9 @@ Integration tests through the public API, in one binary. `support.rs` has the fa
 - `databases.rs` - PostgreSQL and MySQL, when their URLs are set
 - `download.rs` - reading while loading, seeking, failures, changed content
 - `files.rs` - adding, reading, locking, deleting, listing
+- `http_answer.rs` - serving over HTTP: ranges, links, growing files
 - `http_source.rs` - downloads by URL against local servers
 - `main.rs` - module tree
 - `recovery.rs` - each state a crash can leave, made by hand
+- `stress.rs` - many tasks at once, with calls abandoned in the middle
 - `support.rs` - temporary stores and a source that misbehaves on request

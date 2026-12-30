@@ -5,6 +5,7 @@ Rule for every change: the index row appears before the file and goes after it, 
 promises only bytes that are already synced.
 
 - `builder.rs` - settings of a store and opening it
+- `catalog.rs` - adds and finds files, with the state of those in use
 - `cleaner.rs` - runs the cleanup rules in the background and on request
 - `disk.rs` - the directory: lock, identity mark, durable file operations, orphans
 - `download.rs` - fetches a file from its source: order, retries, pauses, limits

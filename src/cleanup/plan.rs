@@ -49,6 +49,30 @@ pub fn plan(policy: &Policy, input: &PlanInput<'_>) -> Plan {
     planner.plan
 }
 
+/// Whether the rule may still delete the first file, given with everything derived from it. It
+/// guards against changes since the plan was made; the limits are not checked again.
+#[cfg(feature = "store")]
+pub(crate) fn still_chosen(
+    rule: &Rule,
+    group: &[FileInfo],
+    now: i64,
+    criteria: Option<&dyn Criteria>,
+) -> bool {
+    let policy = Policy::default();
+    let input = PlanInput {
+        files: group,
+        in_use: &HashSet::new(),
+        now,
+        free_space: 0,
+        criteria,
+    };
+    let planner = Planner::new(&policy, &input);
+    !group.is_empty()
+        && planner.is_about(rule, 0)
+        && planner.is_due(rule, 0)
+        && planner.is_deletable(rule, 0)
+}
+
 struct Planner<'a> {
     input: &'a PlanInput<'a>,
     by_id: HashMap<FileId, usize>,
@@ -139,19 +163,24 @@ impl<'a> Planner<'a> {
             && rule.select.matches(file, self.input.criteria)
     }
 
+    /// Whether so much time has passed since then.
+    fn passed(&self, since: i64, wait: Duration) -> bool {
+        let passed = self.input.now.saturating_sub(since).max(0);
+        u128::from(passed.unsigned_abs()) >= wait.as_millis()
+    }
+
     fn is_due(&self, rule: &Rule, index: usize) -> bool {
         let file = &self.input.files[index];
-        let passed = |since: i64, wait: Duration| {
-            u128::from(self.input.now.saturating_sub(since).max(0) as u64) >= wait.as_millis()
-        };
-        let due = match rule.trigger {
-            Trigger::Age(wait) => passed(file.created_at, wait),
-            Trigger::Idle(wait) => passed(file.accessed_at, wait),
-            Trigger::SinceConsumed(wait) => file.consumed_at.is_some_and(|at| passed(at, wait)),
-            Trigger::TotalBytes(_) | Trigger::Count(_) | Trigger::FreeSpaceBelow(_) => true,
-        };
-        due && passed(file.created_at, rule.guard.min_age)
-            && passed(file.accessed_at, rule.guard.min_idle)
+        match rule.trigger {
+            Trigger::Age(wait) => self.passed(file.created_at, wait),
+            Trigger::Idle(wait) => self.passed(file.accessed_at, wait),
+            Trigger::SinceConsumed(wait) => {
+                file.consumed_at.is_some_and(|at| self.passed(at, wait))
+            }
+            // Deleting a file that takes no space would not bring the limit any closer.
+            Trigger::TotalBytes(_) | Trigger::FreeSpaceBelow(_) => self.weight(index) > 0,
+            Trigger::Count(_) => true,
+        }
     }
 
     /// A file goes together with everything derived from it, so nothing in that group may be
@@ -161,6 +190,8 @@ impl<'a> Planner<'a> {
             let file = &self.input.files[i];
             file.ownership == Ownership::Managed
                 && !file.locked
+                && self.passed(file.created_at, rule.guard.min_age)
+                && self.passed(file.accessed_at, rule.guard.min_idle)
                 && rule.copies.include(file.sole_copy)
                 && !self.input.in_use.contains(&file.id)
         });
@@ -190,11 +221,16 @@ impl<'a> Planner<'a> {
         group
     }
 
+    /// Bytes the file takes together with everything derived from it.
+    fn weight(&self, index: usize) -> u64 {
+        let group = self.group(index);
+        group.iter().map(|&i| self.input.files[i].loaded).sum()
+    }
+
     fn delete(&mut self, rule: &Rule, index: usize) {
-        let mut bytes = 0;
+        let bytes = self.weight(index);
         for member in self.group(index) {
             self.gone[member] = true;
-            bytes += self.input.files[member].loaded;
         }
         self.freed += bytes;
         self.plan.deletions.push(Deletion {

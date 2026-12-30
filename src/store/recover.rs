@@ -46,9 +46,14 @@ impl Inner {
         match info.state {
             FileState::Partial | FileState::Failed => self.mend_partial(record, on_disk).await,
             FileState::Recording => match on_disk {
-                Some(size) if size > 0 => {
+                Some(size) if size > 0 || info.locked => {
                     report.interrupted.push(info.id);
                     self.close_recording(record, size).await
+                }
+                None if info.locked => {
+                    report.missing.push(info.id);
+                    self.save(record, &RangeSet::default(), FileState::Missing)
+                        .await
                 }
                 _ => {
                     self.index.begin_delete(&[info.id]).await?;
@@ -91,6 +96,7 @@ impl Inner {
     }
 
     async fn close_recording(&self, record: &Record, size: u64) -> Result<(), Error> {
+        disk::sync(&record.info.path)?;
         let progress = Progress {
             ranges: &RangeSet::full(size),
             size: Some(size),

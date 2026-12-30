@@ -9,6 +9,7 @@ Each sentence on a new line.
 - Run `cargo clippy` and `cargo fmt` after changes.
 
 ## Tech stack
-- SQLite/PostgreSQL/MySQL through Sea-ORM.
-- Dynamic local HTTP loopback server.
-- MPSC command queue for download stream priority.
+- SQLite/PostgreSQL/MySQL through Sea-ORM, each behind its own feature.
+- One download task per file; positions of open readers set its order.
+- HTTP answers and signed links without a server of its own.
+- The design is in `docs/design.md`, the map of the code starts at `MAP.md`.

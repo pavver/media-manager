@@ -42,13 +42,24 @@ impl Inner {
         if policy.uses_custom() && self.criteria.is_none() {
             return Err(Error::NoCriteria);
         }
+        let mut names = HashSet::new();
+        if let Some(rule) = policy.rules.iter().find(|rule| !names.insert(&rule.name)) {
+            return Err(Error::DuplicateRule(rule.name.clone()));
+        }
         *self.policy.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(policy);
         self.cleanup_wanted.notify_one();
         Ok(())
     }
 
+    fn policy(&self) -> Arc<Policy> {
+        Arc::clone(&self.policy.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub(super) async fn plan_cleanup(&self) -> Result<Plan, Error> {
-        let policy = Arc::clone(&self.policy.lock().unwrap_or_else(PoisonError::into_inner));
+        self.plan_by(&self.policy()).await
+    }
+
+    async fn plan_by(&self, policy: &Policy) -> Result<Plan, Error> {
         if policy.rules.is_empty() {
             return Ok(Plan::default());
         }
@@ -62,7 +73,7 @@ impl Inner {
             free_space,
             criteria: self.criteria.as_deref(),
         };
-        Ok(plan(&policy, &input))
+        Ok(plan(policy, &input))
     }
 
     async fn in_use(&self) -> HashSet<FileId> {
@@ -72,16 +83,19 @@ impl Inner {
     }
 
     pub(super) async fn clean_up(&self) -> Result<CleanupReport, Error> {
-        let plan = self.plan_cleanup().await?;
+        let policy = self.policy();
+        let plan = self.plan_by(&policy).await?;
         let mut report = CleanupReport {
             deleted: Vec::new(),
             unmet: plan.unmet,
         };
         for deletion in plan.deletions {
-            let by = RemoveBy::Rule(deletion.rule.clone());
-            match self.remove(deletion.id, by).await {
+            let Some(rule) = policy.rules.iter().find(|r| r.name == deletion.rule) else {
+                continue;
+            };
+            match self.remove(deletion.id, RemoveBy::Rule(rule.clone())).await {
                 Ok(()) => report.deleted.push(deletion),
-                // The file was opened, locked or deleted since the plan was made.
+                // The file was opened, changed or deleted since the plan was made.
                 Err(Error::Busy(_) | Error::Locked(_) | Error::NotFound) => {}
                 Err(error) => return Err(error),
             }

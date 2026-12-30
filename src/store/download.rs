@@ -1,10 +1,10 @@
 //! Fetches a file from its source: one download per file, whatever the number of readers.
 //! Positions readers wait for are fetched first.
 
-use super::Inner;
 use super::index::Content;
 use super::live::{Live, Role, WriteClaim};
 use super::sink::Sink;
+use super::{Event, Inner};
 use crate::error::Error;
 use crate::ranges::ByteRange;
 use crate::source::{ByteStream, Source, SourceError, SourceInfo};
@@ -66,7 +66,7 @@ impl From<SourceError> for Stop {
 
 impl Inner {
     /// Start the download of an unfinished file unless one runs already.
-    pub(super) fn ensure_download(
+    pub(super) async fn start_download(
         self: &Arc<Self>,
         info: &FileInfo,
         live: &Arc<Live>,
@@ -79,15 +79,19 @@ impl Inner {
             .sources
             .get(&origin.source)
             .ok_or_else(|| Error::UnknownSource(origin.source.clone()))?;
+        // One that is being paused would not go on.
+        live.settled().await?;
         let Some(claim) = live.claim(Role::Download, &self.stop) else {
             return Ok(());
         };
+        let retried = info.state == FileState::Failed;
         let download = Download {
             inner: Arc::clone(self),
             source: Arc::clone(source),
             key: origin.key.clone(),
             mime: info.attrs.mime.clone(),
             category: info.attrs.category.clone(),
+            retried,
         };
         self.spawn(download.run(claim));
         Ok(())
@@ -101,9 +105,32 @@ impl Inner {
             Some(active) if active.role == Role::Application => return Err(Error::Busy(id)),
             Some(active) => active.cancel.cancel(),
         }
-        let mut progress = live.progress.subscribe();
-        let stopped = progress.wait_for(|p| p.active.is_none()).await;
-        stopped.map(drop).map_err(|_| Error::Closed)
+        live.settled().await
+    }
+
+    /// Go on with a paused or failed download.
+    pub(super) async fn resume(self: &Arc<Self>, id: FileId) -> Result<(), Error> {
+        let (record, live) = self.open_live(id).await?;
+        self.start_download(&record.info, &live).await
+    }
+
+    async fn save_partial(&self, live: &Live) -> Result<(), Error> {
+        self.save_state(live, FileState::Partial, None).await
+    }
+
+    /// Record that the download gave up.
+    pub(super) async fn fail(&self, live: &Live, error: &str) -> Result<(), Error> {
+        let saved = self.save_state(live, FileState::Failed, Some(error)).await;
+        // The readers must learn it even if the index cannot.
+        live.progress.send_modify(|progress| {
+            progress.state = FileState::Failed;
+            progress.error = Some(error.to_owned());
+        });
+        self.emit(Event::Failed {
+            id: live.id,
+            error: error.to_owned(),
+        });
+        saved
     }
 }
 
@@ -113,6 +140,8 @@ struct Download {
     key: String,
     mime: Option<String>,
     category: Category,
+    /// The index still says that it failed.
+    retried: bool,
 }
 
 impl Download {
@@ -120,6 +149,12 @@ impl Download {
         let id = claim.live.id;
         let cancel = claim.cancel.clone();
         let inner = Arc::clone(&self.inner);
+        let live = Arc::clone(&claim.live);
+        if self.retried
+            && let Err(error) = inner.save_partial(&live).await
+        {
+            tracing::error!(%id, %error, "cannot save that a download goes on");
+        }
         let _slot = tokio::select! {
             _ = cancel.cancelled() => return,
             slot = inner.slots.acquire() => slot.ok(),
@@ -135,7 +170,8 @@ impl Download {
                 let end = transfer.run().await;
                 transfer.settle(end).await
             }
-            Err(error) => Err(error),
+            Err(Error::Removed) => return,
+            Err(error) => inner.fail(&live, &error.to_string()).await,
         };
         match done {
             Ok(()) | Err(Error::Removed) => {}

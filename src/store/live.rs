@@ -1,6 +1,7 @@
 //! The state in memory of a file that is being read or written, shared by all who use it.
 
 use super::index::Record;
+use crate::error::Error;
 use crate::ranges::{ByteRange, RangeSet};
 use crate::types::{FileId, FileState};
 use std::collections::HashMap;
@@ -100,6 +101,14 @@ impl Live {
             live: Arc::clone(self),
             cancel,
         })
+    }
+
+    /// Wait until a writer that was told to stop has stopped.
+    pub async fn settled(&self) -> Result<(), Error> {
+        let mut progress = self.progress.subscribe();
+        let is_stopping = |p: &Progress| p.active.as_ref().is_some_and(|a| a.cancel.is_cancelled());
+        let settled = progress.wait_for(|p| !is_stopping(p)).await;
+        settled.map(drop).map_err(|_| Error::Closed)
     }
 
     pub fn mark_removed(&self) {

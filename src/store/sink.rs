@@ -5,7 +5,7 @@ use super::Inner;
 use super::disk;
 use super::event::Event;
 use super::index::Progress as Saved;
-use super::live::WriteClaim;
+use super::live::{Live, WriteClaim};
 use crate::error::Error;
 use crate::ranges::{ByteRange, RangeSet};
 use crate::types::FileState;
@@ -38,6 +38,7 @@ impl Sink {
             return Err(Error::Removed);
         }
         disk::make_parent(&path)?;
+        let is_new = disk::size_of(&path)?.is_none();
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -45,6 +46,9 @@ impl Sink {
             .open(&path)
             .await
             .map_err(Error::io(&path))?;
+        if is_new {
+            disk::sync_parent(&path)?;
+        }
         drop(lock);
         Ok(Self {
             inner,
@@ -71,6 +75,11 @@ impl Sink {
                 && end > size
             {
                 return Err(Error::PastEnd(size));
+            }
+            // A crash leaves only the length of the file to tell what was recorded.
+            let written = progress.ranges.total();
+            if progress.state == FileState::Recording && offset != written {
+                return Err(Error::NotAtEnd(written));
             }
         }
         self.write_file(offset, data)
@@ -117,7 +126,7 @@ impl Sink {
         }
         self.sync_data().await?;
         let state = self.claim.live.progress.borrow().state;
-        self.save_as(state, None, false).await?;
+        self.inner.save_state(&self.claim.live, state, None).await?;
         self.unsaved = 0;
         self.saved_at = Instant::now();
         Ok(())
@@ -126,29 +135,6 @@ impl Sink {
     async fn sync_data(&self) -> Result<(), Error> {
         let done = self.file.sync_data().await;
         done.map_err(Error::io(&self.claim.live.path))
-    }
-
-    async fn save_as(
-        &self,
-        state: FileState,
-        error: Option<&str>,
-        interrupted: bool,
-    ) -> Result<(), Error> {
-        let (ranges, size) = {
-            let progress = self.claim.live.progress.borrow();
-            (progress.ranges.clone(), progress.size)
-        };
-        let saved = Saved {
-            ranges: &ranges,
-            size,
-            state,
-            last_error: error,
-            interrupted,
-        };
-        self.inner
-            .index
-            .save_progress(self.claim.live.id, &saved)
-            .await
     }
 
     /// Throw away what is loaded: the source has other content now.
@@ -160,7 +146,10 @@ impl Sink {
             progress.epoch += 1;
         });
         // The index lets go of the bytes before the disk does.
-        self.save_as(FileState::Partial, None, false).await?;
+        let live = &self.claim.live;
+        self.inner
+            .save_state(live, FileState::Partial, None)
+            .await?;
         self.unsaved = 0;
         let cut = self.file.set_len(0).await;
         cut.map_err(Error::io(&self.claim.live.path))
@@ -206,16 +195,30 @@ impl Sink {
     /// Give up the download, keeping what is loaded.
     pub async fn fail(&mut self, error: &str) -> Result<(), Error> {
         self.sync_data().await?;
-        self.save_as(FileState::Failed, Some(error), false).await?;
         self.unsaved = 0;
-        self.claim.live.progress.send_modify(|progress| {
-            progress.state = FileState::Failed;
-            progress.error = Some(error.to_owned());
-        });
-        self.inner.emit(Event::Failed {
-            id: self.claim.live.id,
-            error: error.to_owned(),
-        });
-        Ok(())
+        self.inner.fail(&self.claim.live, error).await
+    }
+}
+
+impl Inner {
+    /// Save the progress of an unfinished file. Its bytes must be synced already.
+    pub(super) async fn save_state(
+        &self,
+        live: &Live,
+        state: FileState,
+        error: Option<&str>,
+    ) -> Result<(), Error> {
+        let (ranges, size) = {
+            let progress = live.progress.borrow();
+            (progress.ranges.clone(), progress.size)
+        };
+        let saved = Saved {
+            ranges: &ranges,
+            size,
+            state,
+            last_error: error,
+            interrupted: false,
+        };
+        self.index.save_progress(live.id, &saved).await
     }
 }

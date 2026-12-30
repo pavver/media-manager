@@ -80,6 +80,8 @@ impl Index {
         // MySQL has no CREATE INDEX IF NOT EXISTS, so there the indexes come with the table.
         if backend == DbBackend::MySql {
             let mut files = schema.create_table_with_index_from_entity(file::Entity);
+            // Its usual collation takes "a" and "A" for one, and a URL is not like that.
+            files.character_set("utf8mb4").collate("utf8mb4_bin");
             self.db.execute(files.if_not_exists()).await?;
             return Ok(());
         }
@@ -125,15 +127,18 @@ impl Index {
         &self,
         namespace: &str,
         origin: &Origin,
-    ) -> Result<Option<Record>, Error> {
-        let row = file::Entity::find()
+    ) -> Result<Option<FileId>, Error> {
+        let id = file::Entity::find()
+            .select_only()
+            .column(file::Column::Id)
             .filter(file::Column::Deleting.eq(false))
             .filter(file::Column::Namespace.eq(namespace))
             .filter(file::Column::OriginSource.eq(origin.source.as_str()))
             .filter(file::Column::OriginKey.eq(origin.key.as_str()))
+            .into_tuple::<uuid::Uuid>()
             .one(&self.db)
             .await?;
-        row.map(|row| self.to_record(row)).transpose()
+        Ok(id.map(FileId))
     }
 
     pub async fn list(&self, query: &ListQuery) -> Result<Vec<Record>, Error> {

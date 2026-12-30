@@ -65,9 +65,9 @@ impl StoreBuilder {
         self
     }
 
-    /// How often the rules run while nothing changes; a minute by default.
+    /// How often the rules run while nothing changes; a minute by default, a second at least.
     pub fn cleanup_every(mut self, period: Duration) -> Self {
-        self.cleanup_every = period;
+        self.cleanup_every = period.max(Duration::from_secs(1));
         self
     }
 
@@ -86,19 +86,21 @@ impl StoreBuilder {
             index.set_setting("store_id", &id).await?;
         }
         let stop = CancellationToken::new();
+        // From here on: if opening fails, the tasks it has started stop too.
+        let guard = stop.clone().drop_guard();
         let inner = Arc::new(Inner {
             dir: self.dir,
             index,
             live: AsyncMutex::default(),
             sources: self.sources,
-            slots: Semaphore::new(self.downloads.parallel),
+            slots: Semaphore::new(self.downloads.parallel.min(Semaphore::MAX_PERMITS)),
             downloads: self.downloads,
             events: broadcast::Sender::new(EVENTS_KEPT),
             policy: Mutex::default(),
             criteria: self.criteria,
             unmet: Mutex::default(),
             cleanup_wanted: Notify::new(),
-            stop: stop.clone(),
+            stop,
             tasks: TaskTracker::new(),
             runtime: Handle::current(),
             _lock: lock,
@@ -109,7 +111,7 @@ impl StoreBuilder {
         Ok(Store {
             inner,
             recovery: Arc::new(recovery),
-            _stop: Arc::new(stop.drop_guard()),
+            _stop: Arc::new(guard),
         })
     }
 }

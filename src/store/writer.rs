@@ -43,7 +43,8 @@ impl Writer {
         self.write_at(self.position, data).await
     }
 
-    /// Write anywhere: an upload may send only the ranges that are missing.
+    /// Write anywhere: an upload may send only the ranges that are missing. A recording is
+    /// written only at its end.
     pub async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), Error> {
         self.sink().write_at(offset, data).await?;
         self.position = offset + data.len() as u64;
@@ -66,14 +67,22 @@ impl Writer {
 
     /// Declare the file complete. When bytes are missing it fails and the file stays `Partial`.
     pub async fn finish(mut self) -> Result<FileInfo, Error> {
-        self.sink().complete(false).await?;
-        let Some(sink) = self.sink.take() else {
-            return Err(Error::Closed);
-        };
+        let mut sink = self
+            .sink
+            .take()
+            .expect("the sink is taken only when the writer is consumed");
         let inner = Arc::clone(&sink.inner);
-        let id = sink.claim.live.id;
-        drop(sink);
-        inner.info(id).await
+        let finish = async move {
+            let inner = Arc::clone(&sink.inner);
+            let id = sink.claim.live.id;
+            if let Err(error) = sink.complete(false).await {
+                abandon(sink).await?;
+                return Err(error);
+            }
+            drop(sink);
+            inner.info(id).await
+        };
+        inner.to_end(finish).await
     }
 }
 
@@ -101,10 +110,11 @@ async fn abandon(mut sink: Sink) -> Result<(), Error> {
     match (state, empty) {
         (FileState::Recording, false) => sink.complete(true).await,
         (FileState::Recording, true) => {
-            let inner = Arc::clone(&sink.inner);
             let id = sink.claim.live.id;
-            drop(sink);
-            inner.remove(id, RemoveBy::EmptyRecording).await
+            match sink.inner.remove(id, RemoveBy::NothingWritten).await {
+                Err(Error::Locked(_)) => sink.complete(true).await,
+                done => done,
+            }
         }
         _ => sink.save().await,
     }

@@ -1,119 +1,82 @@
-# Media Manager
+# media-manager
 
-High-performance Rust library designed to manage, download, stream, and cache media assets locally.
+Вбудовуване сховище файлів на Rust.
+Зберігає файли будь-якого типу, завантажує їх із джерел і віддає ще до кінця завантаження.
+Крейт не є окремим додатком: користувачі, права та HTTP-сервер належать додатку, у який його вбудовано.
+
+Задум і причини рішень описано в [docs/design.md](docs/design.md).
+
+## Можливості
+
+- **Читання під час завантаження.** Перемотка вперед одразу переводить завантаження на потрібне місце.
+- **Одне завантаження на файл**, скільки б не було читачів; докачування після обриву, повтори, ліміт одночасних.
+- **Власні джерела** через трейт `Source`; готове джерело для URL закриває доступ до внутрішньої мережі.
+- **Upload, генерація та живий запис**, який можна дивитися, поки він триває.
+- **Гнучке автоочищення**: фільтри, ліміти, строки, порядок видалення, власні критерії додатка.
+- **Захист файлів**: `locked` не дає видалити файл узагалі, `sole_copy` зачіпають лише правила, які прямо це дозволяють.
+- **Стійкість до збоїв**: перервані завантаження, записи й видалення доводяться до ладу під час відкриття.
+- **HTTP Range** і тимчасові підписані посилання для браузера.
 
 ## Features
 
-- **Local HTTP Loopback Server**: Integrates with mobile video players (e.g., ExoPlayer) by serving requested video/audio ranges using `206 Partial Content` HTTP status.
-- **Sparse/Progressive Downloader**: Supports chunked download of files over WebSocket or HTTP Range queries with automatic connection retry logic.
-- **Seek Priority Streaming**: When a video player seeks to a future offset, the local server signals the downloader to prioritize downloading bytes starting at that offset. The downloader satisfies the player request immediately and subsequently resumes downloading skipped chunks in the background.
-- **RAM Eviction**: Unused media metadata is dynamically unloaded from RAM once active streaming/downloading tasks finish.
-- **Sea-ORM Database Caching**: Backed by SQLite, PostgreSQL, or MySQL via Sea-ORM, storing byte segment maps to allow seamless resumes.
-- **Flexible Retention Metadata**: Supports tagging downloads with source types (`Chat`, `Channel`, `Camera`, `System`, etc.) and a `keep_forever` flag to allow custom garbage collection policies.
+| Feature | Що вмикає |
+|---|---|
+| (без features) | типи та правила очищення; збирається для wasm |
+| `sqlite`, `postgres`, `mysql` | сховище з обліком у цій базі |
+| `source-http` | завантаження за URL |
+| `http` | відповіді з Range і тимчасові посилання |
 
----
+## Приклад
 
-## Architecture Overview
-
-```mermaid
-graph TD
-    Player[ExoPlayer / Video Player] -->|HTTP GET Range| HttpServer[Local HTTP Server]
-    HttpServer -->|Verify Loaded Ranges| DB[(SQLite / Database)]
-    HttpServer -->|1. SeekPriority Signal| Downloader[Progressive Downloader]
-    HttpServer -->|2. Await chunk notify| Downloader
-    Downloader -->|3. Fetch chunk| Remote[HTTP server / WS Server]
-    Downloader -->|4. Write chunk| Disk[(Local Disk Storage)]
-    Downloader -->|5. Save range| DB
-    Downloader -->|6. Trigger notify| HttpServer
-    HttpServer -->|Read from disk| Player
-```
-
----
-
-## Database Schema
-
-Managed dynamically via Sea-ORM. The database contains two tables:
-
-### 1. `media_entries`
-Stores global metadata about each file in the cache.
-
-| Field | Type | Description |
-|---|---|---|
-| `file_id` | `Text` (PK) | Unique identifier of the file (UUID/Hash). |
-| `url` | `Text` (Nullable) | Original download URL. |
-| `file_path` | `Text` | Destination file path on local storage. |
-| `total_size` | `Integer` | Total size of the file in bytes. |
-| `category` | `Integer` | Media category type mapped to `u8`. |
-| `source_type` | `Integer` | Source type (e.g. Chat, Channel, Camera) mapped to `u8`. |
-| `source_id` | `Text` (Nullable) | Associated source instance ID (e.g. Chat ID or Camera ID). |
-| `created_at` | `Integer` | Unix timestamp of record creation. |
-| `last_accessed_at` | `Integer` | Unix timestamp of last stream/read request. |
-| `keep_forever` | `Boolean` | Flag indicating the file should bypass automatic garbage collection. |
-| `is_fully_loaded` | `Boolean` | Flag indicating whether 100% of bytes are cached locally. |
-
-### 2. `loaded_ranges`
-Stores indices of byte segments stored on disk. Cascades deletion when a `media_entries` record is removed.
-
-| Field | Type | Description |
-|---|---|---|
-| `file_id` | `Text` (PK, FK) | Foreign key pointing to `media_entries.file_id`. |
-| `start_offset` | `Integer` (PK) | Starting byte position of the downloaded segment. |
-| `end_offset` | `Integer` | Ending byte position of the downloaded segment. |
-
----
-
-## API Reference
-
-### Initialization
 ```rust
-// Initialize with a standalone SQLite database path
-pub async fn init(data_dir: PathBuf) -> Result<Arc<MediaManager>, String>;
+let db = connect_sqlite("data/index.db").await?;
+let store = Store::builder("data/store", db)
+    .source("http", HttpSource::new(HttpConfig::default())?)
+    .cleanup(policy)
+    .auto_resume(true)
+    .build()
+    .await?;
 
-// Or share an existing Sea-ORM database connection pool (e.g. inside a server process)
-pub async fn init_with_connection(db: DatabaseConnection, data_dir: PathBuf) -> Result<Arc<MediaManager>, String>;
+let book = store.fetch(Origin::new("http", url), FileAttrs::default()).await?;
+let mut reader = store.read(book.id, 1_000_000..).await?;
+while let Some(bytes) = reader.next().await? {
+    // байти приходять у міру завантаження
+}
+store.set_consumed(book.id, true).await?;
 ```
 
-### Downloads Control
+Правило «аудіо не більше 10 ГБ, першими видаляти давно не вживані»:
+
 ```rust
-// Spawns a background task to download a file, supporting WebSocket or HTTP sources
-pub async fn start_download(
-    manager: Arc<MediaManager>,
-    rt: &tokio::runtime::Handle,
-    client_ws: Option<Arc<NotifiClient>>,
-    file_id: String,
-    total_size_param: u64,
-    category: MediaCategory,
-    source_type: MediaSourceType,
-    source_id: Option<String>,
-    keep_forever: bool,
-    url: Option<String>,
-) -> Result<(), String>;
-
-// Instantly cancels an ongoing download task
-pub async fn stop_download(manager: Arc<MediaManager>, file_id: String) -> Result<(), String>;
+Rule {
+    name: "audio".into(),
+    select: Filter::Category(Category::Audio),
+    copies: Copies::Replaceable,
+    trigger: Trigger::TotalBytes(10 << 30),
+    order: vec![OrderBy::LeastRecentlyUsed],
+    guard: Guard::default(),
+}
 ```
 
-### Path & URL Query
-```rust
-// Returns the local file path if the file is fully downloaded
-pub async fn get_media_file_path(manager: Arc<MediaManager>, file_id: String) -> Result<Option<String>, String>;
+Відтворення в браузері під час завантаження:
 
-// Returns a loopback URL (e.g. http://127.0.0.1:54321/media/uuid) to pass to ExoPlayer
-pub async fn get_local_media_url(manager: Arc<MediaManager>, file_id: String) -> Result<Option<String>, String>;
+```sh
+cargo run --example audiobook --features sqlite,source-http,http -- <URL>
 ```
 
-### Local Media Registration (Builder Pattern)
-Allows registering already existing files or saving raw in-memory bytes into cache storage.
-```rust
-// Initialize the builder
-let builder = MediaRegisterBuilder::new(manager, file_id, category)
-    .source_type(MediaSourceType::Camera)
-    .source_id("camera_uuid".to_string())
-    .keep_forever(true);
+## Умови використання
 
-// Option A: Register an existing local file on disk
-let entry = builder.register_local_file(PathBuf::from("/path/to/file.mp4")).await?;
+- Одне сховище займає одну теку й одну базу (на спільному сервері PostgreSQL окрему схему).
+- `Store::build` викликається всередині tokio.
+- Перед завершенням програми варто викликати `Store::close`, щоб зберегти останні завантажені байти.
 
-// Option B: Save raw bytes to local data directory and register
-let entry = builder.save_bytes(raw_mp3_data).await?;
+## Перевірка
+
+```sh
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo check --target wasm32-unknown-unknown
 ```
+
+Тести PostgreSQL і MySQL запускаються, якщо `TEST_POSTGRES_URL` і `TEST_MYSQL_URL` вказують на порожні бази.
+Без них ці тести нічого не перевіряють.

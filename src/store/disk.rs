@@ -70,6 +70,14 @@ fn write_durably(path: &Path, content: &[u8]) -> Result<(), Error> {
     sync_parent(path)
 }
 
+/// Make the content of a file that somebody else wrote survive a power loss.
+pub(super) fn sync(path: &Path) -> Result<(), Error> {
+    let file = File::options().write(true).open(path);
+    let file = file.map_err(Error::io(path))?;
+    file.sync_all().map_err(Error::io(path))?;
+    sync_parent(path)
+}
+
 /// Make the entry of `path` in its directory survive a power loss.
 pub(super) fn sync_parent(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]

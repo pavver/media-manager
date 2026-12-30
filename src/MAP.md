@@ -4,6 +4,7 @@ The public surface of the crate. The plain types and the cleanup rules build eve
 the rest needs the `store` feature.
 
 - `cleanup/` - the rules of automatic deletion and the choice of what to delete
+- `http/` - serves files over HTTP and signs temporary links
 - `source/` - where files are fetched from
 - `store/` - the engine: disk, index, readers, writers, downloads
 - `error.rs` - the one error type of the store

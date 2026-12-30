@@ -3,18 +3,20 @@
 
 use super::event::Event;
 use super::index::Record;
-use super::{Inner, disk};
+use super::live::Live;
+use super::{Inner, disk, now_ms};
+use crate::cleanup::{Rule, still_chosen};
 use crate::error::Error;
 use crate::types::{FileId, FileInfo, FileState, Ownership};
+use std::collections::HashMap;
 use std::sync::Weak;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RemoveBy {
     Application,
-    /// A rule spares files that are in use; its name goes to the event.
-    Rule(String),
-    /// A recording that ended before its first byte.
-    EmptyRecording,
+    /// The rule must still choose the file, now that nothing can change it.
+    Rule(Rule),
+    /// A new file whose writer has not written a byte.
+    NothingWritten,
 }
 
 impl Inner {
@@ -23,19 +25,23 @@ impl Inner {
         let mut live = self.live.lock().await;
         let group = self.index.group(id).await?;
         self.refuse_locked(&group).await?;
-        let in_use = |record: &&Record| live.get(&record.info.id).is_some_and(is_alive);
         match &by {
             RemoveBy::Application => {
-                if let Some(record) = group.iter().find(|r| r.info.state == FileState::Recording) {
-                    return Err(Error::Recording(record.info.id));
+                if let Some(id) = recorded_now(&group, &live) {
+                    return Err(Error::Recording(id));
                 }
             }
-            RemoveBy::Rule(_) => {
+            RemoveBy::Rule(rule) => {
+                let in_use = |record: &&Record| live.get(&record.info.id).is_some_and(is_alive);
                 if let Some(record) = group.iter().find(in_use) {
                     return Err(Error::Busy(record.info.id));
                 }
+                let files: Vec<FileInfo> = group.iter().map(|r| r.info.clone()).collect();
+                if !still_chosen(rule, &files, now_ms(), self.criteria.as_deref()) {
+                    return Err(Error::Busy(id));
+                }
             }
-            RemoveBy::EmptyRecording => {}
+            RemoveBy::NothingWritten => {}
         }
         let ids: Vec<FileId> = group.iter().map(|record| record.info.id).collect();
         self.index.begin_delete(&ids).await?;
@@ -47,8 +53,8 @@ impl Inner {
         drop(live);
 
         let rule = match by {
-            RemoveBy::Rule(rule) => Some(rule),
-            RemoveBy::Application | RemoveBy::EmptyRecording => None,
+            RemoveBy::Rule(rule) => Some(rule.name),
+            RemoveBy::Application | RemoveBy::NothingWritten => None,
         };
         for id in ids {
             self.emit(Event::Removed {
@@ -101,6 +107,18 @@ impl Inner {
         }
         result
     }
+}
+
+/// A recording that has a writer. One without it is an ordinary file to delete.
+fn recorded_now(group: &[Record], live: &HashMap<FileId, Weak<Live>>) -> Option<FileId> {
+    let is_written = |id: &FileId| {
+        let file = live.get(id).and_then(Weak::upgrade);
+        file.is_some_and(|file| file.progress.borrow().active.is_some())
+    };
+    let recordings = group
+        .iter()
+        .filter(|r| r.info.state == FileState::Recording);
+    recordings.map(|r| r.info.id).find(is_written)
 }
 
 pub(super) fn is_alive<T>(file: &Weak<T>) -> bool {

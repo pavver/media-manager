@@ -84,6 +84,10 @@ impl Reader {
     /// Size of the file, once it is known. Waits for a download to learn it; `None` when it is
     /// known only at the end, as with a recording.
     pub async fn size(&mut self) -> Result<Option<u64>, Error> {
+        if self.progress.borrow().size.is_none() {
+            // It counts as waiting for bytes, so the download does not wait for a free slot.
+            self.presence.waits_at(self.position);
+        }
         let known = self
             .progress
             .wait_for(|p| {
@@ -95,11 +99,42 @@ impl Reader {
             })
             .await
             .map_err(|_| Error::Closed)?;
+        self.presence.at(self.position);
         match known.size {
             Some(size) => Ok(Some(size)),
             None if known.removed => Err(Error::Removed),
             None if known.state == FileState::Failed => Err(failure(&known)),
             None => Ok(None),
+        }
+    }
+
+    /// Fail now if the next byte cannot come: it is not there and nothing is loading it.
+    #[cfg(feature = "http")]
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.step(&self.progress.borrow()).map(drop)
+    }
+
+    /// Read only this range from now on.
+    #[cfg(feature = "http")]
+    pub(crate) fn narrow(&mut self, range: crate::ranges::ByteRange) {
+        self.position = range.start;
+        self.end = Some(range.end);
+        self.presence.at(self.position);
+    }
+
+    /// Bytes that can be read without waiting; waits for the first of them. Zero at the end.
+    #[cfg(feature = "http")]
+    pub(crate) async fn ready(&mut self) -> Result<u64, Error> {
+        loop {
+            let step = self.step(&self.progress.borrow())?;
+            match step {
+                Step::Read(_) => {
+                    let progress = self.progress.borrow();
+                    return Ok(progress.ranges.available_from(self.position));
+                }
+                Step::Done => return Ok(0),
+                Step::Wait => self.wait().await?,
+            }
         }
     }
 
@@ -143,6 +178,7 @@ impl Reader {
         match (&progress.active, progress.state) {
             (Some(_), _) => Ok(Step::Wait),
             (None, FileState::Failed) => Err(failure(progress)),
+            (None, FileState::Missing) => Err(Error::Missing),
             (None, _) => Err(Error::Incomplete(self.position)),
         }
     }
@@ -197,6 +233,9 @@ fn failure(progress: &Progress) -> Error {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        if self.inner.stop.is_cancelled() {
+            return;
+        }
         let inner = Arc::clone(&self.inner);
         let id = self.live.id;
         self.inner.spawn(async move {

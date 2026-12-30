@@ -1,7 +1,7 @@
 //! The same life of a file on the other databases. Set the URL of an empty database to run them.
 
 use crate::support::*;
-use media_manager::{CopyKind, Error, FileAttrs, FileState, ListQuery, Store};
+use media_manager::{CopyKind, Error, FileAttrs, FileState, ListQuery, Origin, Store};
 use tempfile::TempDir;
 
 async fn live_through(variable: &str) {
@@ -17,6 +17,15 @@ async fn live_through(variable: &str) {
         builder.build().await.unwrap()
     };
     let store = open().await;
+    let mut ids = Vec::new();
+    for key in ["abc", "ABC", "abc"] {
+        let origin = Origin::new("fake", key);
+        ids.push(store.fetch(origin, FileAttrs::default()).await.unwrap().id);
+    }
+    assert!(ids[0] == ids[2] && ids[0] != ids[1], "keys differ in case");
+    for id in &ids[..2] {
+        store.remove(*id).await.unwrap();
+    }
     let fetched = store.fetch(origin(), FileAttrs::default()).await.unwrap();
     let info = wait_until(&store, fetched.id, |i| i.state == FileState::Complete).await;
     let child = FileAttrs {

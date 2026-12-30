@@ -1,6 +1,7 @@
 //! The engine: files on the disk, their index in a database, and the tasks that load and clean.
 
 mod builder;
+mod catalog;
 mod cleaner;
 mod disk;
 mod download;
@@ -25,11 +26,10 @@ pub use writer::Writer;
 
 use crate::cleanup::{Criteria, Plan, Policy};
 use crate::error::Error;
-use crate::ranges::RangeSet;
 use crate::source::Source;
 use crate::types::{CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
-use index::{Index, Record};
-use live::{Live, Role};
+use index::Index;
+use live::Live;
 use remove::RemoveBy;
 use sea_orm::DatabaseConnection;
 use std::collections::{HashMap, HashSet};
@@ -90,23 +90,9 @@ impl Store {
     /// Add a file by its origin and start to download it. The same origin in the same namespace
     /// gives the file that is already there.
     pub async fn fetch(&self, origin: Origin, attrs: FileAttrs) -> Result<FileInfo, Error> {
-        let inner = &self.inner;
-        if !inner.sources.contains_key(&origin.source) {
-            return Err(Error::UnknownSource(origin.source));
-        }
-        let mut live = inner.live.lock().await;
-        let record = match inner.index.find_origin(&attrs.namespace, &origin).await? {
-            Some(record) => record,
-            None => {
-                let mut info = new_info(inner, attrs, CopyKind::Replaceable);
-                info.origin = Some(origin);
-                inner.add(info).await?
-            }
-        };
-        let file = share(&mut live, &record);
-        drop(live);
-        inner.ensure_download(&record.info, &file)?;
-        inner.info(record.info.id).await
+        let inner = Arc::clone(&self.inner);
+        let fetch = async move { inner.fetch(origin, attrs).await };
+        self.inner.to_end(fetch).await
     }
 
     /// Register a file that is already on the disk elsewhere. The store never erases it.
@@ -118,13 +104,13 @@ impl Store {
     ) -> Result<FileInfo, Error> {
         let path = std::path::absolute(&path).map_err(Error::io(path.as_ref()))?;
         let size = disk::size_of(&path)?.ok_or(Error::NotFound)?;
-        let _live = self.inner.live.lock().await;
-        let mut info = new_info(&self.inner, attrs, copy);
+        let mut info = self.inner.new_info(attrs, copy);
         info.ownership = Ownership::External;
         info.path = path;
         info.size = Some(size);
         info.loaded = size;
         info.state = FileState::Complete;
+        let _live = self.inner.live.lock().await;
         Ok(self.inner.add(info).await?.info)
     }
 
@@ -136,28 +122,20 @@ impl Store {
         copy: CopyKind,
         size: Option<u64>,
     ) -> Result<Writer, Error> {
-        let mut info = new_info(&self.inner, attrs, copy);
+        let mut info = self.inner.new_info(attrs, copy);
         info.size = size;
-        self.write_new(info).await
+        let inner = Arc::clone(&self.inner);
+        let open = async move { inner.write_new(info).await };
+        self.inner.to_end(open).await
     }
 
-    /// Add a live recording: readers follow it while it is written.
+    /// Add a live recording: readers follow it while it is written, from the first byte on.
     pub async fn record(&self, attrs: FileAttrs, copy: CopyKind) -> Result<Writer, Error> {
-        let mut info = new_info(&self.inner, attrs, copy);
+        let mut info = self.inner.new_info(attrs, copy);
         info.state = FileState::Recording;
-        self.write_new(info).await
-    }
-
-    async fn write_new(&self, info: FileInfo) -> Result<Writer, Error> {
-        let mut live = self.inner.live.lock().await;
-        let id = info.id;
-        let record = self.inner.add(info).await?;
-        let file = share(&mut live, &record);
-        drop(live);
-        let claim = file
-            .claim(Role::Application, &self.inner.stop)
-            .ok_or(Error::Busy(id))?;
-        Writer::open(Arc::clone(&self.inner), claim).await
+        let inner = Arc::clone(&self.inner);
+        let open = async move { inner.write_new(info).await };
+        self.inner.to_end(open).await
     }
 
     /// Continue an upload whose writer was dropped; `Writer::missing` says what to send.
@@ -178,8 +156,7 @@ impl Store {
             Bound::Unbounded => None,
         };
         let mut live = self.inner.live.lock().await;
-        let record = self.inner.index.get(id).await?;
-        let file = share(&mut live, &record);
+        let (record, file) = self.inner.share(&mut live, id).await?;
         let mut reader = Reader::new(
             Arc::clone(&self.inner),
             Arc::clone(&file),
@@ -190,7 +167,7 @@ impl Store {
         reader.open_now().await?;
         drop(live);
         if record.info.origin.is_some() {
-            match self.inner.ensure_download(&record.info, &file) {
+            match self.inner.start_download(&record.info, &file).await {
                 // What is loaded can be read without the source.
                 Ok(()) | Err(Error::UnknownSource(_)) => {}
                 Err(error) => return Err(error),
@@ -225,6 +202,8 @@ impl Store {
     }
 
     pub async fn set_copy_kind(&self, id: FileId, copy: CopyKind) -> Result<(), Error> {
+        // Under the lock, so that a cleanup sees it before it deletes the file.
+        let _live = self.inner.live.lock().await;
         self.inner.index.set_copy_kind(id, copy).await.map_err(gone)
     }
 
@@ -239,7 +218,9 @@ impl Store {
     /// Delete the file and everything derived from it. A download is stopped; readers finish with
     /// what they can already read; a locked file and a running recording are refused.
     pub async fn remove(&self, id: FileId) -> Result<(), Error> {
-        self.inner.remove(id, RemoveBy::Application).await
+        let inner = Arc::clone(&self.inner);
+        let remove = async move { inner.remove(id, RemoveBy::Application).await };
+        self.inner.to_end(remove).await
     }
 
     pub fn set_cleanup(&self, policy: Policy) -> Result<(), Error> {
@@ -253,7 +234,10 @@ impl Store {
 
     /// Run the rules now instead of waiting for the background task.
     pub async fn clean_up(&self) -> Result<CleanupReport, Error> {
-        self.inner.clean_up().await
+        let inner = Arc::clone(&self.inner);
+        self.inner
+            .to_end(async move { inner.clean_up().await })
+            .await
     }
 
     /// Erase the files in the directory of the store that the index does not know. Look at
@@ -264,8 +248,8 @@ impl Store {
         Ok(orphans)
     }
 
-    /// Stop the downloads, save their state and wait until every task has ended. The directory
-    /// is free for another store once the readers and writers are gone too.
+    /// Stop the downloads, save their state and wait until every task has ended. Drop the readers
+    /// and writers first: while one exists, the directory is not free for another store.
     pub async fn close(self) {
         self.inner.stop.cancel();
         self.inner.tasks.close();
@@ -283,46 +267,17 @@ impl Inner {
         self.tasks.spawn_on(task, &self.runtime);
     }
 
-    /// Insert a new file. The caller holds the lock of `live`.
-    async fn add(&self, info: FileInfo) -> Result<Record, Error> {
-        if let Some(parent) = info.attrs.parent {
-            self.index.get(parent).await?;
+    /// Run an operation of several steps to its end even when the application stops waiting for it,
+    /// as it does on a timeout or when its client disconnects.
+    async fn to_end<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, Error>> + Send + 'static,
+    ) -> Result<T, Error> {
+        match self.tasks.spawn_on(work, &self.runtime).await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(Error::Closed),
         }
-        let ranges = match (info.state, info.size) {
-            (FileState::Complete, Some(size)) => RangeSet::full(size),
-            _ => RangeSet::default(),
-        };
-        let record = Record { info, ranges };
-        self.index.insert(&record).await?;
-        self.emit(Event::Added { id: record.info.id });
-        Ok(record)
-    }
-
-    async fn open_live(&self, id: FileId) -> Result<(Record, Arc<Live>), Error> {
-        let mut live = self.live.lock().await;
-        let record = self.index.get(id).await?;
-        let file = share(&mut live, &record);
-        Ok((record, file))
-    }
-
-    async fn resume(self: &Arc<Self>, id: FileId) -> Result<(), Error> {
-        let (record, live) = self.open_live(id).await?;
-        self.ensure_download(&record.info, &live)
-    }
-
-    async fn info(&self, id: FileId) -> Result<FileInfo, Error> {
-        let live = self.live.lock().await;
-        let mut info = self.index.get(id).await?.info;
-        overlay(&mut info, &live);
-        Ok(info)
-    }
-
-    async fn list(&self, query: &ListQuery) -> Result<Vec<FileInfo>, Error> {
-        let live = self.live.lock().await;
-        let records = self.index.list(query).await?;
-        let mut files: Vec<FileInfo> = records.into_iter().map(|record| record.info).collect();
-        files.iter_mut().for_each(|info| overlay(info, &live));
-        Ok(files)
     }
 
     async fn touch(&self, id: FileId, at: i64) {
@@ -330,51 +285,6 @@ impl Inner {
             Ok(()) | Err(Error::Removed) => {}
             Err(error) => tracing::warn!(%id, %error, "cannot save the time of the last read"),
         }
-    }
-}
-
-/// The state shared by everyone who uses this file now.
-fn share(live: &mut HashMap<FileId, Weak<Live>>, record: &Record) -> Arc<Live> {
-    let entry = live.entry(record.info.id).or_default();
-    entry.upgrade().unwrap_or_else(|| {
-        let file = Arc::new(Live::new(record));
-        *entry = Arc::downgrade(&file);
-        file
-    })
-}
-
-/// The index lags behind a file that is being written; show what is really there.
-fn overlay(info: &mut FileInfo, live: &HashMap<FileId, Weak<Live>>) {
-    if let Some(file) = live.get(&info.id).and_then(Weak::upgrade) {
-        let progress = file.progress.borrow();
-        info.size = progress.size;
-        info.loaded = progress.ranges.total();
-        info.state = progress.state;
-        info.last_error.clone_from(&progress.error);
-        info.version.clone_from(&progress.version);
-    }
-}
-
-fn new_info(inner: &Inner, attrs: FileAttrs, copy: CopyKind) -> FileInfo {
-    let id = FileId::random();
-    let now = now_ms();
-    FileInfo {
-        id,
-        attrs,
-        origin: None,
-        version: None,
-        ownership: Ownership::Managed,
-        path: inner.index.managed_path(id),
-        locked: false,
-        sole_copy: copy == CopyKind::Sole,
-        size: None,
-        loaded: 0,
-        state: FileState::Partial,
-        last_error: None,
-        interrupted: false,
-        created_at: now,
-        accessed_at: now,
-        consumed_at: None,
     }
 }
 
