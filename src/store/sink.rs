@@ -143,6 +143,14 @@ impl Sink {
         Ok(())
     }
 
+    /// Save and tell everything now, for no more bytes may come for long.
+    pub async fn rest(&mut self) -> Result<(), Error> {
+        if self.unreported {
+            self.report_now();
+        }
+        self.save().await
+    }
+
     async fn sync_data(&self) -> Result<(), Error> {
         let done = self.file.sync_data().await;
         done.map_err(Error::io(&self.claim.live.path))

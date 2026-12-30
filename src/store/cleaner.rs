@@ -1,7 +1,7 @@
 //! Runs the cleanup rules: when something changed, and now and then for the rules about time.
 
 use super::event::Event;
-use super::remove::{RemoveBy, is_alive};
+use super::remove::{RemoveBy, is_alive, is_in_use};
 use super::{Inner, ListQuery, disk, now_ms};
 use crate::cleanup::{Deletion, Plan, PlanInput, Policy, Unmet, plan};
 use crate::error::Error;
@@ -79,7 +79,8 @@ impl Inner {
     async fn in_use(&self) -> HashSet<FileId> {
         let mut live = self.live.lock().await;
         live.retain(|_, file| is_alive(file));
-        live.keys().copied().collect()
+        let used = live.iter().filter(|(_, file)| is_in_use(file));
+        used.map(|(id, _)| *id).collect()
     }
 
     pub(super) async fn clean_up(&self) -> Result<CleanupReport, Error> {

@@ -65,6 +65,8 @@ impl HttpSource {
         });
         let mut builder = Client::builder()
             .redirect(follow)
+            // On a redirect it would replace the one of the application.
+            .referer(false)
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
             .default_headers(header_map(&config.default_headers)?);

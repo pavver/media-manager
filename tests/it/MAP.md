@@ -15,6 +15,7 @@ Integration tests through the public API, in one binary. `support.rs` has the fa
 - `live_list.rs` - the live list of files: rights, filters, windows
 - `main.rs` - module tree
 - `mobile_network.rs` - long outages and a slow connection between a phone and the server
+- `read_ahead.rs` - downloads that stay only so far ahead of the readers
 - `recovery.rs` - each state a crash can leave, made by hand
 - `stress.rs` - many tasks at once, with calls abandoned in the middle
 - `support.rs` - temporary stores and a source that misbehaves on request

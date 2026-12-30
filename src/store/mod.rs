@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
@@ -64,6 +64,7 @@ struct Inner {
     leaving: Mutex<HashSet<FileId>>,
     sources: HashMap<String, Arc<dyn Source>>,
     downloads: DownloadConfig,
+    read_ahead: watch::Sender<Option<u64>>,
     slots: Semaphore,
     events: broadcast::Sender<Event>,
     policy: Mutex<Arc<Policy>>,
@@ -247,6 +248,18 @@ impl Store {
         self.inner.resume(id).await
     }
 
+    /// Load only so many bytes ahead of each reader, and nothing of a file nobody reads: this saves
+    /// traffic on a mobile network. Even the size of such a file is not asked for. `None`, as by default, loads every file in full. At least one
+    /// megabyte is loaded. Running downloads obey at once, but a source that cannot start in the
+    /// middle, or does not know the size, still sends everything.
+    pub fn set_read_ahead(&self, bytes: Option<u64>) {
+        self.inner.read_ahead.send_if_modified(|limit| {
+            let changed = *limit != bytes;
+            *limit = bytes;
+            changed
+        });
+    }
+
     /// Forbid or allow deleting the file, both by rules and by hand.
     pub async fn set_locked(&self, id: FileId, locked: bool) -> Result<(), Error> {
         let _live = self.inner.live.lock().await;
@@ -306,7 +319,8 @@ impl Store {
     }
 
     /// [`Store::remove`] for every file that matches, with everything derived from them. Locked
-    /// files and running recordings stay, and the report names them.
+    /// files and running recordings stay, and the report names them. After an error the files before
+    /// it are deleted.
     pub async fn remove_where(&self, filter: Filter) -> Result<RemoveReport, Error> {
         let inner = Arc::clone(&self.inner);
         let remove = async move { inner.remove_where(&filter).await };

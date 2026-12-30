@@ -5,7 +5,7 @@ use super::event::Event;
 use super::index::Record;
 use super::live::Live;
 use super::{Inner, disk, now_ms};
-use crate::cleanup::{Rule, still_chosen};
+use crate::cleanup::{Filter, Rule, still_chosen};
 use crate::error::Error;
 use crate::types::{FileId, FileInfo, FileState, Ownership};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,8 @@ use std::sync::{MutexGuard, PoisonError, Weak};
 
 pub(super) enum RemoveBy {
     Application,
+    /// The application again, but only if the file still matches.
+    Filter(Filter),
     /// The rule must still choose the file, now that nothing can change it.
     Rule(Rule),
     /// A new file whose writer has not written a byte.
@@ -26,13 +28,19 @@ impl Inner {
         let group = self.index.group(id).await?;
         self.refuse_locked(&group).await?;
         match &by {
-            RemoveBy::Application => {
+            RemoveBy::Application | RemoveBy::Filter(_) => {
+                if let RemoveBy::Filter(filter) = &by
+                    && let Some(record) = group.first()
+                    && !filter.matches(&record.info, self.criteria.as_deref())
+                {
+                    return Err(Error::Busy(id));
+                }
                 if let Some(id) = recorded_now(&group, &live) {
                     return Err(Error::Recording(id));
                 }
             }
             RemoveBy::Rule(rule) => {
-                let in_use = |record: &&Record| live.get(&record.info.id).is_some_and(is_alive);
+                let in_use = |record: &&Record| live.get(&record.info.id).is_some_and(is_in_use);
                 if let Some(record) = group.iter().find(in_use) {
                     return Err(Error::Busy(record.info.id));
                 }
@@ -64,7 +72,7 @@ impl Inner {
 
         let rule = match by {
             RemoveBy::Rule(rule) => Some(rule.name),
-            RemoveBy::Application | RemoveBy::NothingWritten => None,
+            _ => None,
         };
         for id in &ids {
             self.emit(Event::Removed {
@@ -170,6 +178,10 @@ fn recorded_now(group: &[Record], live: &HashMap<FileId, Weak<Live>>) -> Option<
         .iter()
         .filter(|r| r.info.state == FileState::Recording);
     recordings.map(|r| r.info.id).find(is_written)
+}
+
+pub(super) fn is_in_use(file: &Weak<Live>) -> bool {
+    file.upgrade().is_some_and(|file| file.is_in_use())
 }
 
 pub(super) fn is_alive<T>(file: &Weak<T>) -> bool {

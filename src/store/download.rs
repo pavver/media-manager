@@ -12,11 +12,14 @@ use crate::types::{Category, FileId, FileState};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{SemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
 /// How far ahead of the download a reader may wait without a jump, and the least that is fetched
 /// for one reader before the download leaves it for another.
 const NEAR: u64 = 1024 * 1024;
+/// The least a reader gets ahead, however small the limit is.
+const LEAST_AHEAD: u64 = 1024 * 1024;
 /// How many times in a row the content may change under a download before it gives up.
 const MAX_RESTARTS: u32 = 3;
 
@@ -29,6 +32,8 @@ pub struct DownloadConfig {
     /// Pause after the first failure; it doubles with every next one.
     pub first_pause: Duration,
     pub longest_pause: Duration,
+    /// See [`Store::set_read_ahead`](super::Store::set_read_ahead).
+    pub read_ahead: Option<u64>,
 }
 
 impl Default for DownloadConfig {
@@ -38,6 +43,7 @@ impl Default for DownloadConfig {
             attempts: 6,
             first_pause: Duration::from_millis(500),
             longest_pause: Duration::from_secs(30),
+            read_ahead: None,
         }
     }
 }
@@ -118,6 +124,29 @@ impl Inner {
         self.start_download(&record, &live).await
     }
 
+    /// Wait until a download may run: for a free slot, or for a reader, who needs none. While
+    /// reading ahead is limited, only a reader makes it run.
+    async fn turn(&self, live: &Live) -> Option<SemaphorePermit<'_>> {
+        let mut limit = self.read_ahead.subscribe();
+        loop {
+            let limited = limit.borrow_and_update().is_some();
+            if limited && live.has_readers() {
+                return None;
+            }
+            live.set_parked(limited);
+            let slot = tokio::select! {
+                slot = self.slots.acquire(), if !limited => Some(slot.ok()),
+                () = live.wait_for_demand(), if !limited => Some(None),
+                () = live.new_place(), if limited => None,
+                _ = limit.changed() => None,
+            };
+            live.set_parked(false);
+            if let Some(slot) = slot {
+                return slot;
+            }
+        }
+    }
+
     async fn save_partial(&self, live: &Live) -> Result<(), Error> {
         self.save_state(live, FileState::Partial, None).await
     }
@@ -159,17 +188,18 @@ impl Download {
         {
             tracing::error!(%id, %error, "cannot save that a download goes on");
         }
-        let _slot = tokio::select! {
-            _ = cancel.cancelled() => return,
-            slot = inner.slots.acquire() => slot.ok(),
-            () = claim.live.wait_for_demand() => None,
+        let slot = tokio::select! {
+            () = cancel.cancelled() => return,
+            slot = inner.turn(&live) => slot,
         };
         let done = match Sink::open(Arc::clone(&inner), claim).await {
             Ok(sink) => {
                 let mut transfer = Transfer {
+                    inner: &inner,
                     download: self,
                     sink,
                     cancel,
+                    slot,
                 };
                 let end = transfer.run().await;
                 transfer.settle(end).await
@@ -184,13 +214,15 @@ impl Download {
     }
 }
 
-struct Transfer {
+struct Transfer<'a> {
+    inner: &'a Inner,
     download: Download,
     sink: Sink,
     cancel: CancellationToken,
+    slot: Option<SemaphorePermit<'a>>,
 }
 
-impl Transfer {
+impl Transfer<'_> {
     /// Record how the download ended.
     async fn settle(&mut self, end: Result<(), Stop>) -> Result<(), Error> {
         match end {
@@ -202,7 +234,7 @@ impl Transfer {
     }
 
     async fn run(&mut self) -> Result<(), Stop> {
-        let config = self.download.inner.downloads.clone();
+        let config = self.inner.downloads.clone();
         let mut failures = 0;
         let mut restarts = 0;
         loop {
@@ -297,7 +329,7 @@ impl Transfer {
             mime: self.download.mime.as_deref(),
             category: &self.download.category,
         };
-        let inner = &self.download.inner;
+        let inner = self.inner;
         let saved = inner.index.save_content(live.id, &known).await;
         inner.unless_leaving(&live, saved).await?;
         live.progress.send_modify(|progress| {
@@ -309,9 +341,11 @@ impl Transfer {
     }
 
     async fn fetch_ranges(&mut self, size: u64) -> Result<(), Stop> {
+        let live = Arc::clone(&self.sink.claim.live);
         let mut cursor = 0;
+        let mut limit = self.inner.read_ahead.subscribe();
         loop {
-            let live = &self.sink.claim.live;
+            let ahead = *limit.borrow_and_update();
             if let Some(wanted) = live.wanted().filter(|&offset| offset < size) {
                 cursor = wanted;
             }
@@ -321,13 +355,53 @@ impl Transfer {
                 ahead.or_else(|| progress.ranges.next_gap(0, size))
             };
             let Some(gap) = gap else { return Ok(()) };
-            cursor = self.fetch_gap(gap).await?;
+            let gap = match ahead {
+                Some(ahead) => live.gap_ahead(ahead.max(LEAST_AHEAD), size),
+                None => Some(gap),
+            };
+            match gap {
+                Some(gap) => cursor = self.fetch_gap(gap, &mut limit).await?,
+                None => self.rest(&live, &mut limit).await?,
+            }
         }
     }
 
-    /// Fetch a missing range, or its beginning when a reader starts to wait elsewhere. Returns
-    /// where it stopped.
-    async fn fetch_gap(&mut self, gap: ByteRange) -> Result<u64, Stop> {
+    /// Wait until a reader comes or moves on, or the limit of reading ahead changes. Meanwhile the
+    /// download takes no slot and does not keep the file from cleanup.
+    async fn rest(
+        &mut self,
+        live: &Live,
+        limit: &mut watch::Receiver<Option<u64>>,
+    ) -> Result<(), Stop> {
+        self.sink.rest().await?;
+        self.slot = None;
+        live.set_parked(true);
+        if !live.has_readers() {
+            self.inner.cleanup_wanted.notify_one();
+        }
+        let news = async {
+            tokio::select! {
+                () = live.new_place() => {}
+                _ = limit.changed() => {}
+            }
+        };
+        let news = self.or_cancel(news).await;
+        live.set_parked(false);
+        news?;
+        if limit.borrow().is_none() {
+            let turn = self.or_cancel(self.inner.turn(live)).await?;
+            self.slot = turn;
+        }
+        Ok(())
+    }
+
+    /// Fetch a missing range, or its beginning when a reader starts to wait elsewhere or the limit
+    /// of reading ahead changes. Returns where it stopped.
+    async fn fetch_gap(
+        &mut self,
+        gap: ByteRange,
+        limit: &mut watch::Receiver<Option<u64>>,
+    ) -> Result<u64, Stop> {
         let mut stream = self.open(gap.start, Some(gap.end)).await?;
         let mut offset = gap.start;
         while offset < gap.end {
@@ -338,7 +412,17 @@ impl Transfer {
                     chunk = stream.next() => Some(chunk),
                 }
             };
-            if let Some(chunk) = self.or_cancel(next).await? {
+            let next = async {
+                tokio::select! {
+                    biased;
+                    _ = limit.changed() => Err(()),
+                    next = next => Ok(next),
+                }
+            };
+            let Ok(next) = self.or_cancel(next).await? else {
+                break;
+            };
+            if let Some(chunk) = next {
                 let mut chunk = chunk.ok_or_else(closed_early)??;
                 chunk.truncate(usize::try_from(gap.end - offset).unwrap_or(usize::MAX));
                 self.sink.write_at(offset, &chunk).await?;

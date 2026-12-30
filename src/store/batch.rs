@@ -86,11 +86,12 @@ impl Inner {
     pub(super) async fn remove_where(&self, filter: &Filter) -> Result<RemoveReport, Error> {
         let mut report = RemoveReport::default();
         for file in self.select(filter).await? {
-            match self.remove(file.id, RemoveBy::Application).await {
+            let by = RemoveBy::Filter(filter.clone());
+            match self.remove(file.id, by).await {
                 Ok(removed) => report.removed.extend(removed),
                 Err(Error::Locked(_) | Error::Recording(_)) => report.kept.push(file.id),
-                // It went together with its parent.
-                Err(Error::NotFound) => {}
+                // It went together with its parent, or does not match any more.
+                Err(Error::NotFound | Error::Busy(_)) => {}
                 Err(error) => return Err(error),
             }
         }

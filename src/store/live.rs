@@ -4,6 +4,7 @@ use super::index::Record;
 use crate::error::Error;
 use crate::ranges::{ByteRange, RangeSet};
 use crate::types::{FileId, FileState};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +17,7 @@ pub(super) struct Live {
     pub progress: watch::Sender<Progress>,
     readers: Mutex<Readers>,
     demanded: Notify,
+    moved: Notify,
 }
 
 pub(super) struct Progress {
@@ -38,6 +40,8 @@ pub(super) struct Progress {
 pub(super) struct Active {
     pub role: Role,
     pub cancel: CancellationToken,
+    /// It has nothing to do until a reader comes or moves on, or the limit of reading ahead changes.
+    pub parked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,7 @@ impl Live {
             }),
             readers: Mutex::default(),
             demanded: Notify::new(),
+            moved: Notify::new(),
         }
     }
 
@@ -94,6 +99,7 @@ impl Live {
             progress.active = Some(Active {
                 role,
                 cancel: cancel.clone(),
+                parked: false,
             });
             if progress.state == FileState::Failed {
                 progress.state = FileState::Partial;
@@ -139,6 +145,27 @@ impl Live {
         })
     }
 
+    /// Whether cleanup must spare the file. A download that waits for a reader to come is no use.
+    pub fn is_in_use(&self) -> bool {
+        let readers = self.readers();
+        let progress = self.progress.borrow();
+        !readers.places.is_empty() || !progress.active.as_ref().is_some_and(|a| a.parked)
+    }
+
+    pub fn has_readers(&self) -> bool {
+        !self.readers().places.is_empty()
+    }
+
+    pub fn set_parked(&self, parked: bool) {
+        self.progress.send_if_modified(|progress| {
+            if let Some(active) = &mut progress.active {
+                active.parked = parked;
+            }
+            // Nobody waits for this.
+            false
+        });
+    }
+
     pub fn is_leaving(&self) -> bool {
         self.progress.borrow().leaving
     }
@@ -155,6 +182,7 @@ impl Live {
         let waiting = None;
         readers.places.insert(key, Place { offset, waiting });
         drop(readers);
+        self.moved.notify_one();
         Presence {
             live: Arc::clone(self),
             key,
@@ -177,6 +205,29 @@ impl Live {
         let readers = self.readers();
         let mut places = readers.places.values();
         places.any(|place| (range.start..range.end).contains(&place.offset))
+    }
+
+    /// What to fetch when only `ahead` bytes after each reader may be: first for the latest that
+    /// waits, then for the one that runs out soonest. One that has more than half of it is left
+    /// alone, or every step of a reader would cost a request to the source.
+    pub fn gap_ahead(&self, ahead: u64, size: u64) -> Option<ByteRange> {
+        let readers = self.readers();
+        let progress = self.progress.borrow();
+        let gaps = readers.places.values().filter_map(|place| {
+            let end = place.offset.saturating_add(ahead).min(size);
+            let gap = progress.ranges.next_gap(place.offset, end)?;
+            let left = gap.start - place.offset;
+            let waiting = place.waiting.filter(|_| left == 0);
+            (left <= ahead / 2).then_some((waiting, Reverse(left), gap))
+        });
+        let first = gaps.max_by_key(|&(waiting, left, _)| (waiting, left));
+        first.map(|(_, _, gap)| gap)
+    }
+
+    /// Resolves once after a reader was opened, moved or began to wait. Only the download may call
+    /// it.
+    pub async fn new_place(&self) {
+        self.moved.notified().await;
     }
 
     /// Wait until a reader needs bytes that are not there.
@@ -223,6 +274,7 @@ impl Presence {
     fn set(&self, offset: u64, waiting: Option<u64>) {
         let place = Place { offset, waiting };
         self.live.readers().places.insert(self.key, place);
+        self.live.moved.notify_one();
     }
 }
 

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -94,6 +94,7 @@ impl StoreBuilder {
             live: AsyncMutex::default(),
             sources: self.sources,
             slots: Semaphore::new(self.downloads.parallel.min(Semaphore::MAX_PERMITS)),
+            read_ahead: watch::Sender::new(self.downloads.read_ahead),
             downloads: self.downloads,
             events: broadcast::Sender::new(EVENTS_KEPT),
             policy: Mutex::default(),

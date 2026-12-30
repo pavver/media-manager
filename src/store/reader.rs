@@ -98,14 +98,16 @@ impl Reader {
                     || p.state == FileState::Recording
             })
             .await
-            .map_err(|_| Error::Closed)?;
+            .map_err(|_| Error::Closed)
+            .and_then(|known| match known.size {
+                Some(size) => Ok(Some(size)),
+                None if known.removed => Err(Error::Removed),
+                None if known.state == FileState::Failed => Err(failure(&known)),
+                None => Ok(None),
+            });
+        // Only now, when the progress is not borrowed: whoever holds both takes the readers first.
         self.presence.at(self.position);
-        match known.size {
-            Some(size) => Ok(Some(size)),
-            None if known.removed => Err(Error::Removed),
-            None if known.state == FileState::Failed => Err(failure(&known)),
-            None => Ok(None),
-        }
+        known
     }
 
     /// Fail now if the next byte cannot come: it is not there and nothing is loading it.

@@ -375,6 +375,10 @@ async fn headers_reach_the_server_but_secrets_do_not_follow_a_redirect_to_anothe
     let there = seen(format!("{base}away")).await;
     assert!(there.contains("x-app: books\n"), "{there}");
     assert!(
+        there.contains("referer: https://books.example/1\n"),
+        "{there}"
+    );
+    assert!(
         !there.contains("cookie") && !there.contains("authorization"),
         "{there}"
     );

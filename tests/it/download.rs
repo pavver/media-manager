@@ -320,7 +320,13 @@ async fn a_deleted_download_stops_with_its_last_reader() {
     let dir = TempDir::new().unwrap();
     let source = Fake::new(content(3 * MB));
     source.allow(MB);
-    let store = open_with(&dir, &source).await;
+    // With one download at a time, the next begins only when the one before has stopped.
+    let config = media_manager::DownloadConfig {
+        parallel: 1,
+        ..Default::default()
+    };
+    let builder = builder(dir.path()).await.source("fake", source.clone());
+    let store = builder.downloads(config).build().await.unwrap();
     let fetch = async || {
         let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
         wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
@@ -341,8 +347,7 @@ async fn a_deleted_download_stops_with_its_last_reader() {
     };
     let erased = tokio::time::timeout(Duration::from_secs(5), erased).await;
     erased.expect("the file is still on the disk");
-    // A download that still ran would hang here.
-    store.close().await;
+    fetch().await;
 }
 
 #[tokio::test]
