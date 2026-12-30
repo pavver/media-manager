@@ -2,8 +2,8 @@
 Each sentence on a new line.
 
 ## Development Rules
-- Do not commit directly to `main` or `master`.
-- Use feature branches.
+- Work on `main`.
+- Commit and push finished work right away.
 - Commit messages must follow Conventional Commits in Ukrainian.
 - Keep warnings clean.
 - Run `cargo clippy` and `cargo fmt` after changes.
