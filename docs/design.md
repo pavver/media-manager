@@ -1,336 +1,130 @@
-# media-manager: дизайн
+# Design
 
-Статус: усі п'ять етапів реалізовано.
+Why the library is the way it is, and the rules a change must not break.
+Where things are is in the `MAP.md` files, how to use them is in `README.md` and the doc comments.
 
-## Мета
+## Roles
 
-Вбудовуваний крейт, який зберігає файли будь-якого типу, довантажує їх із джерел і віддає ще до кінця завантаження.
-Крейт не є окремим додатком і не знає, у який додаток його вбудовано.
-
-Поза межами крейта: користувачі та права, перекодування, створення мініатюр, інтерфейс.
-
-## Ролі
-
-| Роль | Де | Склад |
+| Role | Where | What it uses |
 |---|---|---|
-| Сховище | сервер | диск, БД, джерело HTTP, роздача через протокол і HTTP |
-| Кеш | телефон | той самий рушій, джерелом є наш сервер |
-| Клієнт | браузер (wasm) | лише типи й запити протоколу, без диска та БД |
+| Store | server | disk, database, HTTP source, answers over the protocol and HTTP |
+| Cache | phone | the same engine, with our server as the source |
+| Client | browser (wasm) | only the types and calls of the protocol |
 
-Приклад з аудіокнигою: URL → сервер → телефон або браузер.
-Кожна ланка читає з попередньої, не чекаючи завершення завантаження.
+An audiobook goes from a URL to the server and on to the phone or the browser.
+Each link reads from the one before it without waiting for the end of the download.
+The phone keeps the same SQLite index as a server, so there is no second implementation.
 
-## Features
+Outside the library: users and rights, transcoding, thumbnails, user interface.
 
-| Feature | Що вмикає |
+## Crash safety
+
+The row in the database appears before the file and goes after it, so the disk never holds a managed file the database does not know.
+
+- Create: the row, then the file.
+- Data: the bytes, `fdatasync`, then the range in the database.
+- Complete: `fsync` of the file, then the state `Complete`.
+- Delete: the mark on the file and everything derived from it in one transaction, then the disk, then the rows.
+
+What opening a store does with the unfinished:
+
+| Found | Done |
 |---|---|
-| (без features) | типи, діапазони, правила очищення; збирається для wasm |
-| `store` | рушій: диск, облік через Sea-ORM, `Reader`, завантажувач |
-| `sqlite`, `postgres`, `mysql` | драйвер БД, кожен вмикає `store` |
-| `source-http` | завантаження за URL |
-| `tls-webpki-roots` | вбудовані кореневі сертифікати замість системних; потрібно для Android |
-| `http` | відповіді Range/HEAD і тимчасові посилання |
-| `link-client` | запити протоколу; разом зі `store` ще й джерело «наш сервер» |
-| `link-server` | `MediaServer`: відповіді зі сховища; вмикає також `http` |
+| marked as deleted | the deletion is finished |
+| `Partial` with a source | goes on from the confirmed ranges, if the application turned on `auto_resume` |
+| `Partial` without a source | stays and waits for the upload to go on; a rule by age removes abandoned ones |
+| `Recording` with bytes | becomes `Complete` with `interrupted = true` |
+| `Recording` without bytes | the row is removed |
+| `Complete`, no file, has a source | back to `Partial` with nothing loaded |
+| `Complete`, no file, no source | `Missing`; `Complete` again if the file comes back |
+| a file without a row | only reported |
 
-Типові набори:
+Unknown files are not deleted by themselves, because the cause may be a database that was lost or restored from an old copy.
+A mark with the id of the store lies in its directory, and a store whose mark is absent or different does not open: the disk is probably not mounted.
 
-- сервер: `postgres` або `sqlite`, `source-http`, `http`, `link-server`;
-- телефон: `sqlite`, `link-client`;
-- браузер: `link-client`.
+## Flags
 
-Телефон використовує той самий облік на SQLite, щоб не підтримувати другу реалізацію.
+- `locked`: neither a rule nor the application can delete the file until the flag is taken off.
+- `sole_copy`: there is nowhere to get the file from again; only rules that say so touch it.
 
-## Типи
+The flags are independent, and `sole_copy` is not derived from the presence of a URL.
+For everything but downloads the application must name the `CopyKind`, so that a forgotten setting cannot lose data.
 
-Точні визначення лежать у `src/types.rs`; тут лише те, що визначає поведінку.
+## Deletion by hand
 
-- `FileAttrs`: те, що про файл каже додаток: `namespace`, `owner`, `parent`, `name`, `category`, `mime`, `tags`, `meta`.
-- `Origin`: звідки можна отримати байти, тобто назва зареєстрованого джерела та ключ у ньому.
-- `Ownership`: керований файл крейт може стерти, про зовнішній лише забуває.
-- `FileState`: `Partial`, `Recording`, `Complete`, `Failed`, `Missing`.
-- `FileInfo`: атрибути, походження, прапорці, розмір, завантажене, стан, часи створення, читання та дослуховування.
+- A locked file, a file derived from a locked one or with a locked one derived from it, and a running recording are refused.
+- A file nobody reads goes at once, and its download or upload stops.
+- A file being read vanishes from lists, statistics and search at once, but the open readers finish.
+  The download goes on for them; when the last one closes, or at the next start, the file is erased.
+- Every Range request of a browser and every `PlayFile` is a reader of its own, so a seek in a deleted file gives 404 there.
+- An external file is only forgotten.
 
-Категорію `Other` завантаження уточнює за MIME-типом джерела.
-Помилки описує один enum `Error`; помилки БД і диска не ігноруються.
+## Downloads
 
-## Зберігання
+- One download per file, whatever the number of readers; their positions decide what comes first.
+- A reader who waits does not wait for a free slot.
+- By default a file is loaded in full.
+  With `set_read_ahead` only a window ahead of each reader is, and a file nobody reads is not loaded at all.
+  A download that waits for a reader takes no slot and does not protect the file from cleanup.
+- A 200 answer to a Range request is never written at an offset.
+- When the version of the source changes, what is loaded is thrown away.
+- Headers for the source lie in the database as plain text, and never appear in `FileInfo`, the protocol, logs or errors.
+- A redirect to another host loses `Authorization` and `Cookie`; all other headers go along, secret ones too.
+- `HttpSource` refuses private addresses, also after a redirect.
 
-Вміст файлів ніколи не потрапляє в БД: він лежить на диску, а в БД є лише шлях і дані про файл.
-Для керованих файлів шлях відносний, тому теку сховища можна перенести без зміни БД.
-Керовані файли розкладаються по підтеках за початком `FileId`, щоб в одній теці не накопичувалися тисячі файлів.
-Завантажені діапазони зберігаються лише для незавершених файлів і видаляються, коли файл стає `Complete`.
+## Cleanup
 
-## Прапорці
+- Without rules nothing is ever deleted, not even what was listened to.
+- A rule checks a file again right before it deletes it, because the plan may be out of date.
+- A limit counts only the files of its own rule, and locked ones too, for they take space.
+- A file goes together with everything derived from it, so a protected derived file protects its parent.
+- A file that is read, loaded or written is never deleted, nor is an external one.
+- A limit that cannot hold because of protected files gives an event; the protection stays.
 
-- `locked`: файл не можна видалити ні правилами, ні вручну, доки прапорець не знято.
-- `sole_copy`: це єдина копія, відновити її нізвідки.
+## Phone
 
-Прапорці незалежні, і `sole_copy` не виводиться з наявності URL.
-Для завантаження з джерела `sole_copy` дорівнює `false`.
-Для згенерованих, отриманих від клієнта та зовнішніх файлів додаток мусить указати `CopyKind` явно, щоб не втратити дані через забуте налаштування.
-Решту ознак, наприклад «завантажено кнопкою», додаток позначає тегами й використовує у правилах.
+The files belong in a private permanent directory of the application, not in the cache of the system, which the system may erase.
+Exclude that directory from backups.
+The application marks a book with `set_consumed`, and a rule deletes it at once or after a delay.
+The server simply has no such rule, so the book stays there.
 
-## Видалення вручну
+### Mobile network
 
-`remove(id)` видаляє будь-який файл, зокрема `sole_copy`, крім випадків нижче.
+The queue of `pv_link` holds 1024 chunks of 16 KB per priority by default, and cancelling a stream does not take out what is queued.
+After a seek the phone therefore first gets up to 16 MB of old data.
+Set `ServerConfig::queue_capacity = 16` on the server.
 
-- `locked` у самого файлу або в похідного: помилка `Locked`, нічого не видаляється.
-- Похідний файл заблокованого батьківського: теж `Locked`.
-- Живий запис: помилка `Recording`, спершу його треба завершити.
-- Файл завантажується, але його не читають: завантаження зупиняється, файл видаляється.
-- Файл читають: він одразу зникає зі списків, статистики та пошуку, а відкриті читачі дочитують до кінця.
-  Завантаження для них триває, а після закриття останнього читача зупиняється, і файл стирається.
-- Файл пише сам додаток (upload, генерація): запис зупиняється.
+Measured with `tc netem` on a book of 60 MB, in milliseconds:
 
-Новий читач видаленого файлу вже не відкриє.
-Кожен запит браузера з Range і кожен `PlayFile` є окремим читачем, тож перемотування видаленого файлу там поверне 404.
-
-Зовнішній файл зникає лише з обліку, на диску він лишається.
-
-## Групові операції
-
-`set_locked_where`, `set_consumed_where`, `remove_where` і `stats` беруть той самий `Filter`, що й правила очищення.
-Похідні файли одного батьківського вибирає `Filter::Parent`.
-
-- Прапорці змінюються в одній транзакції; файли, де вони вже такі, не змінюються.
-- `remove_where` пропускає заблоковані файли та живі записи й повертає їх у `kept`.
-- `stats` рахує завантажені байти, а не повний розмір, і диска не обходить.
-
-## Стійкість до збоїв
-
-Головне правило: запис у БД з'являється раніше за файл і зникає пізніше за нього.
-Тому на диску не буває керованого файлу, про який БД не знає.
-
-Порядок операцій:
-
-- Створення: запис у БД, потім файл.
-- Дані: байти на диск, `fdatasync`, потім діапазон у БД.
-- Завершення: `fsync` файлу, потім стан `Complete`.
-- Видалення: стан `Deleting` для файлу та всіх похідних в одній транзакції, стирання з диска, видалення записів із БД.
-
-Файл, який читають, стирається після закриття останнього читача.
-Якщо процес упаде раніше, файл стирається під час наступного запуску.
-
-Під час відкриття `Store` перевіряє незавершене до того, як приймати запити:
-
-| Знайдено | Дія |
-|---|---|
-| `Deleting` | довести видалення до кінця |
-| `Partial` із джерелом | продовжити з підтверджених діапазонів, якщо додаток увімкнув автопродовження |
-| `Partial` без джерела (upload, генерація) | лишити й чекати продовження; покинуті прибирає правило за віком |
-| `Recording`, файл не порожній | зберегти записане як `Complete` з `interrupted = true` |
-| `Recording`, файл порожній або відсутній | видалити запис |
-| `Complete`, файлу немає, є джерело | повернути в `Partial` без діапазонів |
-| `Complete`, файлу немає, джерела немає | стан `Missing`; якщо файл повернеться, стане `Complete` |
-| файл у теці сховища без запису в БД | лише повідомити, автоматично не видаляти |
-
-Знайдене описує `RecoveryReport`, який повертає `store.recovery()`.
-
-Невідомі файли не видаляються самі, бо причиною може бути втрачена або відновлена зі старої копії БД.
-Додаток може прибрати їх окремим викликом `remove_orphans()`.
-Якщо стерти файл не вдалося, він лишається в стані `Deleting`, а спроба повторюється під час роботи та наступного запуску.
-
-У теці сховища лежить файл-мітка з ID, який збігається з ID у БД.
-Якщо мітки немає або ID інший, `Store` не відкривається: імовірно, диск не змонтовано або вказано не ту теку.
-Блокування теки не дає двом процесам відкрити одне сховище одночасно.
-
-Тести відтворюють кожен проміжний стан вручну, а окремий тест багаторазово вбиває процес під час роботи й перевіряє сховище після нього.
-
-## Рушій
-
-```rust
-let store = Store::builder(dir, db)
-    .source("http", HttpSource::new(HttpConfig::default())?)
-    .cleanup(policy)
-    .auto_resume(true)
-    .build().await?;
-let report = store.recovery();                                // що виправлено після збою
-
-let info   = store.fetch(origin, attrs).await?;               // завантажити
-let info   = store.import(path, attrs, copy).await?;          // зареєструвати зовнішній файл
-let writer = store.create(attrs, copy, size).await?;          // генерація, upload
-let writer = store.record(attrs, copy).await?;                // живий запис
-let writer = store.resume_writing(id).await?;                 // продовжити upload
-let reader = store.read(id, range).await?;                    // чекає на відсутні байти
-store.pause(id).await?;
-store.resume(id).await?;
-store.set_read_ahead(Some(8 << 20));                          // економити мобільний трафік
-store.set_consumed(id, true).await?;
-store.set_locked(id, true).await?;
-store.set_copy_kind(id, copy).await?;
-store.remove(id).await?;
-let events = store.events();
-store.close().await;
-```
-
-- `Store` є звичайним об'єктом без глобального стану.
-- Повторний `fetch` того самого джерела в тому самому `namespace` повертає наявний файл.
-- На файл працює одне завантаження незалежно від кількості читачів.
-- Читання незавершеного файлу саме запускає його завантаження і не чекає на вільне місце серед одночасних.
-- Позиції читачів визначають, які шматки качати першими.
-- `set_read_ahead(Some(n))` обмежує завантаження: лише `n` байтів попереду кожного читача, а файл без читачів не качається зовсім.
-  Ліміт можна змінити будь-коли, наприклад під час переходу між Wi-Fi та мобільною мережею; `None` (типово) качає файли повністю.
-  Поки таке завантаження чекає, воно не займає місця серед одночасних і не захищає файл від очищення.
-  Джерело без діапазонів або без відомого розміру все одно надсилає все.
-- Стан файлу передається через `tokio::sync::watch`, тому сповіщення між перевіркою та очікуванням не губиться.
-- Діапазон потрапляє в БД лише після запису байтів на диск.
-- Живий запис, генерація та upload використовують один `Writer`; запис пишеться лише в кінець.
-- Операції з кількох кроків доходять до кінця, навіть якщо додаток перестав чекати на них.
-- `remove` стирає похідні файли разом із батьківським.
-
-## Джерела
-
-Трейт `Source` має два методи: `probe` повертає розмір, MIME, версію та підтримку діапазонів, а `open` повертає потік байтів діапазону.
-
-- Без підтримки Range файл качається лише підряд.
-- Відповідь 200 на запит із Range ніколи не записується зі зміщенням.
-- Якщо версія джерела (ETag) змінилася, завантажене відкидається і завантаження починається заново.
-- Тимчасові збої повторюються зі зростаючою паузою.
-- Заголовки для джерела (`Referer`, `Cookie`) додаток передає через `fetch_with`, а замінює через `set_headers`.
-- Вони зберігаються в БД відкритим текстом разом із файлом, тож докачування після перезапуску йде з тими самими.
-- `FileInfo`, протокол і журнали заголовків не показують.
-- Перенаправлення на інший хост не несе `Authorization` і `Cookie`; решта заголовків іде далі.
-- `HttpSource` перевіряє TLS, обмежує розмір і забороняє внутрішні адреси, зокрема після перенаправлень.
-
-## Очищення
-
-Політика складається зі списку правил, який додаток може змінити під час роботи.
-
-```rust
-pub struct Rule {
-    pub name: String,
-    pub select: Filter,      // яких файлів стосується
-    pub copies: Copies,      // Replaceable (типово), SoleOnly або Any
-    pub trigger: Trigger,    // коли спрацьовує
-    pub order: Vec<OrderBy>, // кого видаляти першим
-    pub guard: Guard,        // кого не чіпати
-}
-```
-
-| Частина | Варіанти |
-|---|---|
-| `Copies` | лише відновлювані, лише `sole_copy`, будь-які |
-| `Filter` | категорія, стан, namespace, власник, теги, розмір, джерело; `All`, `Any`, `Not` |
-| `Trigger` | сумарний розмір, кількість, вік, час без звернень, вільне місце на диску, час після `consumed` |
-| `OrderBy` | найстаріші, давно не вживані, найбільші, найменші, спершу відновлювані (не `sole_copy`), спершу дослухані, найзаповненіша категорія |
-| `Guard` | мінімальний вік, мінімальний час без звернень |
-
-Критерії в `order` застосовуються послідовно: наступний вирішує нічию попереднього.
-Для логіки поза цим набором додаток реалізує трейт `Criteria`, а в правилах називає критерій через `Custom`.
-
-Правила роботи:
-
-- Назви правил у політиці не повторюються.
-- Безпосередньо перед видаленням правило ще раз перевіряє файл, бо після складання плану він міг змінитися.
-- Файли, які не займають місця, не видаляються заради місця.
-- `locked` не може обійти жодне правило.
-- Правило стосується `sole_copy` лише тоді, коли в ньому явно вказано `SoleOnly` або `Any`.
-- Ліміт рахує лише файли свого правила: ті, що підходять під `select` і `copies`.
-- Файл видаляється разом із похідними, тому захист будь-якого похідного захищає й батьківський.
-- Ліміт категорії для `FullestCategory` береться з правила `TotalBytes`, у якого `select` є саме цією категорією.
-- Без правил нічого не видаляється, зокрема й дослухане.
-- Заблоковані файли враховуються в лімітах, бо займають місце.
-- Файли, які читаються, качаються або записуються, не видаляються ніколи.
-- Зовнішні файли очищення не чіпає.
-- `plan_cleanup()` показує, що і за яким правилом буде видалено, нічого не видаляючи.
-- Якщо ліміт не вдається виконати через захист, крейт надсилає подію, а не порушує захист.
-
-Приклад:
-
-| Правило | Коли | Порядок |
-|---|---|---|
-| фото | понад 1 ГБ | найстаріші |
-| аудіо | понад 10 ГБ | давно не вживані |
-| відео | понад 10 ГБ, вік від 1 години | найбільші |
-| записи камер (`SoleOnly`) | вік понад 30 днів | найстаріші |
-| усі (`Any`) | понад 20 ГБ | спершу відновлювані, потім найзаповненіша категорія, потім давно не вживані |
-| дослухане на телефоні | одразу після `consumed` | не має значення |
-
-## Телефон
-
-Файли лежать у приватній постійній папці додатка, а не в системному кеші, тому ОС не стирає їх сама.
-Видаленням керують лише правила крейта та сам додаток.
-Папку треба виключити з резервного копіювання ОС.
-Дослухану книгу додаток позначає через `set_consumed`, і правило видаляє її одразу або із заданою затримкою.
-Якщо книга ще відкрита в плеєрі, правило спрацює після закриття читача.
-Що саме прибирати, вирішує додаток: викликом `remove` або своїми правилами.
-На сервері правила для дослуханого просто не задають, тому там книга лишається.
-
-### Мобільна мережа
-
-Черга `pv_link` типово вміщує 1024 шматки по 16 КБ на пріоритет, а скасування потоку не викидає з неї вже поставленого.
-Тому після перемотування телефон спершу отримує до 16 МБ старих даних.
-На сервері варто задати `ServerConfig::queue_capacity = 16`.
-
-Виміряно з `tc netem`, книга 60 МБ, мілісекунди:
-
-| Мережа | Черга | Вікно | Перший байт | Перемотування |
+| Network | Queue | Window | First byte | Seek |
 |---|---|---|---|---|
-| 20 Мбіт/с, RTT 50 мс | 1024 | немає | 300 | 7100-9200 |
-| 20 Мбіт/с, RTT 50 мс | 32 | немає | 305 | 460-510 |
-| 20 Мбіт/с, RTT 50 мс | 8 | немає | 307 | 210-300 |
-| 20 Мбіт/с, RTT 50 мс | 1024 | 2 МБ | 307 | 140-220 |
-| 5 Мбіт/с, RTT 100 мс | 1024 | 2 МБ | 650 | 3800 |
-| 5 Мбіт/с, RTT 100 мс | 16 | 2 МБ | 820 | 1100-1200 |
-| 5 Мбіт/с, RTT 100 мс | 16 | немає | 670 | 1100-1200 |
+| 20 Mbit/s, RTT 50 ms | 1024 | none | 300 | 7100-9200 |
+| 20 Mbit/s, RTT 50 ms | 32 | none | 305 | 460-510 |
+| 20 Mbit/s, RTT 50 ms | 8 | none | 307 | 210-300 |
+| 20 Mbit/s, RTT 50 ms | 1024 | 2 MB | 307 | 140-220 |
+| 5 Mbit/s, RTT 100 ms | 1024 | 2 MB | 650 | 3800 |
+| 5 Mbit/s, RTT 100 ms | 16 | 2 MB | 820 | 1100-1200 |
+| 5 Mbit/s, RTT 100 ms | 16 | none | 670 | 1100-1200 |
 
-Уже завантажене відкривається за 3-10 мс.
-Розмір блоків читання налаштовувати немає потреби: затримку визначає черга, а не вони.
+What is loaded already opens in 3-10 ms.
 
-## Протокол
+## Protocol
 
-Типи будуються на `pv_protocol_core`, а `MediaService` додаток вмикає у свій `protocol!`.
-Права вирішує додаток через трейт `Access`: що дозволено з файлом і чи можна додати новий.
-Файл, який клієнтові не можна бачити, для нього не існує.
-Шлях на диску сервера, походження файлу й текст помилки завантаження клієнтам не передаються.
-Одне походження в одному `namespace` дає один файл, тому користувачам, які не мають знати про файли інших, потрібні окремі `namespace`.
+- The application decides about rights through `Access`; a file a client may not see does not exist for it.
+- The path on the server, the origin of a file and the text of a download error are never sent to clients.
+- One origin in one `namespace` is one file, so users who must not learn of each other's files need namespaces of their own.
+- There is no request for a list: the first update of the `Files` collection is the list.
+- An upload is many `WritePart` requests, because a stream of `pv_link` must fit into `request_timeout` as a whole.
+  The size of a part grows on a fast connection and shrinks after a timeout.
+- Bytes of an upload that are written are never overwritten.
+- `DownloadFile` has the lowest priority, `PlayFile` the one of streams.
+- A player in a browser should ask `PlayFile` for small parts: a stream nobody reads stops the whole connection.
+- Without a connection downloads and uploads wait instead of failing.
 
-| Запит | Вид | Пріоритет |
-|---|---|---|
-| `GetFile`, `RemoveFile`, `CreateLink` | request | `Normal` |
-| `FetchFile` (URL → сервер) | request | `Normal` |
-| `StatFile`: розмір, тип і версія вмісту | request | `Normal` |
-| `PlayFile` | stream | `Stream` |
-| `DownloadFile` | stream | `Bulk` |
-| `CreateUpload`, `MissingParts` | request | `Normal` |
-| `WritePart` | request | `Bulk` |
-| `Files` | collection | список, стан і прогрес |
+## Links for browsers
 
-Окремого `ListFiles` немає: перше оновлення колекції `Files` і є списком.
+The client asks for `CreateLink` over the protocol, the application checks the rights, and the browser opens a URL with a signed token.
 
-Upload іде окремими запитами `WritePart`, а не одним потоком.
-Потік у `pv_link` мусить уміститися в `request_timeout` цілком, тож великий файл так не передати.
-Розмір частини росте на швидкому з'єднанні та зменшується після тайм-ауту.
-Після обриву клієнт питає, яких діапазонів бракує, і надсилає лише їх.
-Уже записані байти upload не перезаписує.
-
-Телефон завантажує через `DownloadFile` і одразу пише на диск.
-Елемент потоку має до 128 КіБ: на одній машині (ROCK 5B+) це дало близько 97 МБ/с завантаження та 29 МБ/с upload.
-Плеєр у браузері має просити через `PlayFile` невеликі частини: потік, який ніхто не читає, зупиняє все з'єднання.
-Поки зв'язку немає, завантаження й upload чекають, а не падають.
-Телефон пам'ятає отримані байти й після обриву чи перезапуску просить лише решту, також для живого запису, розмір якого ще невідомий.
-
-## Тимчасові посилання
-
-1. Клієнт надсилає `CreateLink` через протокол, а додаток перевіряє права.
-2. Крейт повертає підписаний токен: файл, строк дії, дозвіл на збереження.
-3. Браузер відкриває URL, а обробник `http` перевіряє токен і віддає Range.
-
-Обробник не відкриває порт сам: додаток вмикає його у свій HTTP-сервер.
-Діапазон у файлі, розмір якого ще невідомий, має кінець там, де байти закінчуються зараз, і плеєр просить наступний.
-HTML, SVG та інші типи, які можуть виконувати скрипти, завжди віддаються як вкладення.
-Токен багаторазовий до кінця строку, бо плеєр робить багато запитів під час перемотки.
-Строк перевіряється на початку кожного запиту.
-
-## Етапи
-
-1. Типи, `Store`, облік, `Writer`, `Reader`, видалення, відновлення після збоїв.
-2. `Source`, HTTP-джерело, завантажувач, читання під час завантаження.
-3. HTTP-обробник і тимчасові посилання, перевірка перемотки у браузері.
-4. Правила очищення.
-5. Протокол, кеш телефону та upload.
-
-Етапи 1–4 не залежать від `pv_link` і `pv_protocol_core`, тож збираються й тестуються окремо.
-`notifiapp-protocol` видаляється на першому етапі.
-Сумісність зі старою базою `media_cache.db` не потрібна.
+- A token works many times until it expires, because a player sends many requests; the time is checked at the start of each.
+- HTML, SVG and other types that can run scripts are always sent as attachments.
+- A range of a file whose size is not known yet ends where the bytes end now, and the player asks for the next one.

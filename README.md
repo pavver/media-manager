@@ -1,37 +1,44 @@
 # media-manager
 
-Вбудовуване сховище файлів на Rust.
-Зберігає файли будь-якого типу, завантажує їх із джерел і віддає ще до кінця завантаження.
-Крейт не є окремим додатком: користувачі, права та HTTP-сервер належать додатку, у який його вбудовано.
+An embeddable file store for Rust.
+It keeps files of any type, fetches them from sources and serves them before the download is over.
+It is not an application: users, rights and the HTTP server belong to the application that embeds it.
 
-Задум і причини рішень описано в [docs/design.md](docs/design.md).
+The reasons behind its behavior are in [docs/design.md](docs/design.md), the map of the code starts at [MAP.md](MAP.md).
 
-## Можливості
+## What it does
 
-- **Читання під час завантаження.** Перемотка вперед одразу переводить завантаження на потрібне місце.
-- **Одне завантаження на файл**, скільки б не було читачів; докачування після обриву, повтори, ліміт одночасних.
-- **Власні джерела** через трейт `Source`; готове джерело для URL закриває доступ до внутрішньої мережі.
-- **Upload, генерація та живий запис**, який можна дивитися, поки він триває.
-- **Гнучке автоочищення**: фільтри, ліміти, строки, порядок видалення, власні критерії додатка.
-- **Захист файлів**: `locked` не дає видалити файл узагалі, `sole_copy` зачіпають лише правила, які прямо це дозволяють.
-- **Групові операції за фільтром**: заблокувати, позначити дослуханим, видалити, порахувати зайняте місце.
-- **Стійкість до збоїв**: перервані завантаження, записи й видалення доводяться до ладу під час відкриття.
-- **Протокол поверх `pv_link`**: телефон кешує файли сервера, upload продовжується після обриву, список файлів оновлюється наживо.
-- **HTTP Range** і тимчасові підписані посилання для браузера.
+- **Reading while loading.** A seek forward moves the download to that place at once.
+- **One download per file**, whatever the number of readers, with resuming, retries and a limit of downloads at once.
+- **Saving mobile traffic**: load only a window ahead of the reader.
+- **Your own sources** through the `Source` trait; the one for URLs keeps the internal network closed.
+- **Uploads, generated files and live recordings**, which can be watched while they go on.
+- **Flexible cleanup**: filters, limits, ages, order of deletion, criteria of the application.
+- **Protected files**: a `locked` file cannot be deleted at all, a `sole_copy` only by rules that say so.
+- **Operations by a filter**: lock, mark as listened to, delete, count the space taken.
+- **Crash safety**: interrupted downloads, recordings and deletions are mended when the store is opened.
+- **A protocol over `pv_link`**: the phone caches files of the server, uploads resume, the list of files is live.
+- **HTTP Range** and temporary signed links for browsers.
 
 ## Features
 
-| Feature | Що вмикає |
+| Feature | What it turns on |
 |---|---|
-| (без features) | типи та правила очищення; збирається для wasm |
-| `sqlite`, `postgres`, `mysql` | сховище з обліком у цій базі |
-| `source-http` | завантаження за URL |
-| `tls-webpki-roots` | вбудовані кореневі сертифікати для `https://` і `wss://`; потрібно для Android |
-| `http` | відповіді з Range і тимчасові посилання |
-| `link-client` | виклики протоколу та upload, збирається для wasm; разом зі сховищем ще й джерело «наш сервер» |
-| `link-server` | відповіді на ці виклики зі сховища |
+| (none) | types and cleanup rules; builds for wasm |
+| `sqlite`, `postgres`, `mysql` | the store with its index in that database |
+| `source-http` | downloads by URL |
+| `tls-webpki-roots` | built-in root certificates for `https://` and `wss://`; Android needs it |
+| `http` | answers with Range, and temporary links |
+| `link-client` | calls of the protocol and uploads, builds for wasm; with a store also the source "our server" |
+| `link-server` | answers to these calls from a store |
 
-## Приклад
+Usual sets:
+
+- server: `sqlite` or `postgres`, `source-http`, `link-server`;
+- phone: `sqlite`, `link-client`, on Android also `tls-webpki-roots`;
+- browser: `link-client`.
+
+## Example
 
 ```rust
 let db = connect_sqlite("data/index.db").await?;
@@ -45,12 +52,12 @@ let store = Store::builder("data/store", db)
 let book = store.fetch(Origin::new("http", url), FileAttrs::default()).await?;
 let mut reader = store.read(book.id, 1_000_000..).await?;
 while let Some(bytes) = reader.next().await? {
-    // байти приходять у міру завантаження
+    // the bytes come as they are loaded
 }
 store.set_consumed(book.id, true).await?;
 ```
 
-Правило «аудіо не більше 10 ГБ, першими видаляти давно не вживані»:
+The rule "at most 10 GB of audio, the least recently used goes first":
 
 ```rust
 Rule {
@@ -63,17 +70,17 @@ Rule {
 }
 ```
 
-Відтворення в браузері під час завантаження:
+Playing in a browser during the download:
 
 ```sh
 cargo run --example audiobook --features sqlite,source-http,http -- <URL>
 ```
 
-## Протокол
+## Protocol
 
-Додаток вмикає `MediaService` у свій `protocol!`, а `wire_version()` домішує до версії свого протоколу.
+The application includes `MediaService` in its own `protocol!` and mixes `wire_version()` into the version of its protocol.
 
-Сервер вирішує, хто що може, через трейт `Access`:
+The server decides who may do what through the `Access` trait:
 
 ```rust
 let media = MediaServer::new(store, MyAccess).links(signer, Duration::from_secs(3600));
@@ -88,7 +95,7 @@ delegate_handlers!(Host, User, |host| &host.media,
 );
 ```
 
-Телефон реєструє сервер як джерело власного сховища й отримує кеш:
+The phone registers the server as a source of its own store and gets a cache:
 
 ```rust
 let phone = Store::builder(dir, db).source("server", RemoteFiles::new(client.clone())).build().await?;
@@ -96,22 +103,23 @@ let (origin, attrs) = view.for_cache("server");
 let book = phone.fetch(origin, attrs).await?;
 ```
 
-Upload (повторний виклик надсилає лише те, чого бракує):
+An upload; another call sends only what is missing:
 
 ```rust
 let file = client.call(CreateUpload { attrs, size }).await?;
 upload_file(&client, file.id, path).await?;
 ```
 
-Поки зв'язку немає, завантаження й upload чекають.
+Without a connection downloads and uploads wait.
+For quick seeks on a mobile network set `queue_capacity = 16` in the `ServerConfig` of `pv_link`; the measurements are in the design.
 
-## Умови використання
+## Conditions of use
 
-- Одне сховище займає одну теку й одну базу (на спільному сервері PostgreSQL окрему схему).
-- `Store::build` викликається всередині tokio.
-- Перед завершенням програми варто викликати `Store::close`, щоб зберегти останні завантажені байти.
+- A store takes one directory and one database (on a shared PostgreSQL server, a schema of its own).
+- Call `Store::build` inside tokio.
+- Call `Store::close` before the program ends, to save the last loaded bytes.
 
-## Перевірка
+## Checks
 
 ```sh
 cargo test --all-features
@@ -119,5 +127,5 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo check --target wasm32-unknown-unknown
 ```
 
-Тести PostgreSQL і MySQL запускаються, якщо `TEST_POSTGRES_URL` і `TEST_MYSQL_URL` вказують на порожні бази.
-Без них ці тести нічого не перевіряють.
+The tests of PostgreSQL and MySQL run when `TEST_POSTGRES_URL` and `TEST_MYSQL_URL` name empty databases.
+Without them these tests check nothing.

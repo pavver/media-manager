@@ -5,6 +5,7 @@ Each sentence on a new line.
 - Work on `main`.
 - Commit and push finished work right away.
 - Commit messages must follow Conventional Commits in Ukrainian.
+- All documentation is in English.
 - Keep warnings clean.
 - Run `cargo clippy` and `cargo fmt` after changes.
 
@@ -12,4 +13,4 @@ Each sentence on a new line.
 - SQLite/PostgreSQL/MySQL through Sea-ORM, each behind its own feature.
 - One download task per file; positions of open readers set its order.
 - HTTP answers and signed links without a server of its own.
-- The design is in `docs/design.md`, the map of the code starts at `MAP.md`.
+- The reasons and rules of the design are in `docs/design.md`, the map of the code starts at `MAP.md`.
