@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use media_manager::source::{ByteStream, Source, SourceError, SourceInfo};
+use media_manager::source::{ByteStream, Headers, Request, Source, SourceError, SourceInfo};
 use media_manager::{
     CopyKind, DownloadConfig, Error, FileAttrs, FileId, FileInfo, Origin, Reader, Store,
     StoreBuilder, connect_sqlite,
@@ -102,6 +102,7 @@ struct State {
     info: SourceInfo,
     faults: VecDeque<Fault>,
     opened: Vec<(u64, Option<u64>)>,
+    headers: Vec<Headers>,
 }
 
 impl Fake {
@@ -117,6 +118,7 @@ impl Fake {
             info,
             faults: VecDeque::new(),
             opened: Vec::new(),
+            headers: Vec::new(),
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -146,6 +148,11 @@ impl Fake {
         state.content = content;
     }
 
+    /// The headers of every `open`.
+    pub fn headers(&self) -> Vec<Headers> {
+        self.state.lock().unwrap().headers.clone()
+    }
+
     pub fn opened(&self) -> Vec<(u64, Option<u64>)> {
         self.state.lock().unwrap().opened.clone()
     }
@@ -153,19 +160,20 @@ impl Fake {
 
 #[async_trait]
 impl Source for Fake {
-    async fn probe(&self, _key: &str) -> Result<SourceInfo, SourceError> {
+    async fn probe(&self, _request: &Request) -> Result<SourceInfo, SourceError> {
         Ok(self.state.lock().unwrap().info.clone())
     }
 
     async fn open(
         &self,
-        _key: &str,
+        request: &Request,
         start: u64,
         end: Option<u64>,
         version: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         let mut state = self.state.lock().unwrap();
         state.opened.push((start, end));
+        state.headers.push(request.headers.clone());
         let mut limit = usize::MAX;
         let mut broken = None;
         match state.faults.pop_front() {

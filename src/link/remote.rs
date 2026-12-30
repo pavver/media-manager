@@ -1,7 +1,7 @@
 //! The server as a source of files: a phone that registers it in its own store gets a cache.
 
 use super::wire::{DownloadFile, FileError, MediaService, Part, StatFile};
-use crate::source::{ByteStream, Source, SourceError, SourceInfo};
+use crate::source::{ByteStream, Request, Source, SourceError, SourceInfo};
 use crate::types::FileId;
 use async_trait::async_trait;
 use pv_link::TransportError;
@@ -35,8 +35,8 @@ impl<P> Source for RemoteFiles<P>
 where
     P: Protocol + Includes<MediaService>,
 {
-    async fn probe(&self, key: &str) -> Result<SourceInfo, SourceError> {
-        let id = parse(key)?;
+    async fn probe(&self, request: &Request) -> Result<SourceInfo, SourceError> {
+        let id = parse(&request.key)?;
         self.online().await?;
         let content = self.client.call(StatFile { id }).await.map_err(failure)?;
         Ok(SourceInfo {
@@ -49,13 +49,13 @@ where
 
     async fn open(
         &self,
-        key: &str,
+        request: &Request,
         start: u64,
         end: Option<u64>,
         version: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         let part = Part {
-            id: parse(key)?,
+            id: parse(&request.key)?,
             start,
             end,
             version: version.map(str::to_owned),

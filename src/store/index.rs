@@ -4,6 +4,7 @@
 use super::entity::{file, setting};
 use crate::error::Error;
 use crate::ranges::RangeSet;
+use crate::source::Headers;
 use crate::types::{Category, CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -15,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 /// Ids in one `IN (...)`, below the parameter limit of every database.
 const IDS_PER_QUERY: usize = 500;
 
@@ -35,6 +36,8 @@ pub struct ListQuery {
 pub(super) struct Record {
     pub info: FileInfo,
     pub ranges: RangeSet,
+    /// Kept out of `FileInfo`, which applications print and pass on.
+    pub headers: Headers,
 }
 
 /// What a writer or a download has achieved, saved in one step.
@@ -67,7 +70,12 @@ impl Index {
         match index.setting("schema_version").await? {
             None => index.set_setting("schema_version", SCHEMA_VERSION).await?,
             Some(version) if version == SCHEMA_VERSION => {}
-            Some(version) => return Err(Error::NewerSchema(version)),
+            Some(version) => {
+                return Err(Error::OtherSchema {
+                    found: version,
+                    needed: SCHEMA_VERSION,
+                });
+            }
         }
         Ok(index)
     }
@@ -240,6 +248,14 @@ impl Index {
         self.update(id, row).await
     }
 
+    pub async fn set_headers(&self, id: FileId, headers: &Headers) -> Result<(), Error> {
+        let row = file::ActiveModel {
+            headers: Set(headers_to_db(headers)?),
+            ..Default::default()
+        };
+        self.update(id, row).await
+    }
+
     pub async fn set_locked(&self, id: FileId, locked: bool) -> Result<(), Error> {
         let row = file::ActiveModel {
             locked: Set(locked),
@@ -343,7 +359,15 @@ impl Index {
             accessed_at: row.accessed_at,
             consumed_at: row.consumed_at,
         };
-        Ok(Record { info, ranges })
+        let headers = match &row.headers {
+            Some(headers) => from_json(headers)?,
+            None => Headers::default(),
+        };
+        Ok(Record {
+            info,
+            ranges,
+            headers,
+        })
     }
 }
 
@@ -371,6 +395,7 @@ fn to_row(record: &Record) -> Result<file::ActiveModel, Error> {
         meta: Set(to_json(&attrs.meta)?),
         origin_source: Set(info.origin.as_ref().map(|o| o.source.clone())),
         origin_key: Set(info.origin.as_ref().map(|o| o.key.clone())),
+        headers: Set(headers_to_db(&record.headers)?),
         version: Set(info.version.clone()),
         external_path: Set(external_path),
         locked: Set(info.locked),
@@ -385,6 +410,11 @@ fn to_row(record: &Record) -> Result<file::ActiveModel, Error> {
         accessed_at: Set(info.accessed_at),
         consumed_at: Set(info.consumed_at),
     })
+}
+
+fn headers_to_db(headers: &Headers) -> Result<Option<String>, Error> {
+    let some = Some(headers).filter(|headers| !headers.is_empty());
+    some.map(to_json).transpose()
 }
 
 fn ranges_to_db(state: FileState, ranges: &RangeSet) -> Result<Option<String>, Error> {

@@ -1,14 +1,14 @@
 //! Fetches a file from its source: one download per file, whatever the number of readers.
 //! Positions readers wait for are fetched first.
 
-use super::index::Content;
+use super::index::{Content, Record};
 use super::live::{Live, Role, WriteClaim};
 use super::sink::Sink;
 use super::{Event, Inner};
 use crate::error::Error;
 use crate::ranges::ByteRange;
-use crate::source::{ByteStream, Source, SourceError, SourceInfo};
-use crate::types::{Category, FileId, FileInfo, FileState};
+use crate::source::{ByteStream, Request, Source, SourceError, SourceInfo};
+use crate::types::{Category, FileId, FileState};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,9 +68,10 @@ impl Inner {
     /// Start the download of an unfinished file unless one runs already.
     pub(super) async fn start_download(
         self: &Arc<Self>,
-        info: &FileInfo,
+        record: &Record,
         live: &Arc<Live>,
     ) -> Result<(), Error> {
+        let info = &record.info;
         if !matches!(info.state, FileState::Partial | FileState::Failed) {
             return Ok(());
         }
@@ -91,7 +92,7 @@ impl Inner {
         let download = Download {
             inner: Arc::clone(self),
             source: Arc::clone(source),
-            key: origin.key.clone(),
+            request: Request::new(origin.key.as_str(), record.headers.clone()),
             mime: info.attrs.mime.clone(),
             category: info.attrs.category.clone(),
             retried,
@@ -114,7 +115,7 @@ impl Inner {
     /// Go on with a paused or failed download.
     pub(super) async fn resume(self: &Arc<Self>, id: FileId) -> Result<(), Error> {
         let (record, live) = self.open_live(id).await?;
-        self.start_download(&record.info, &live).await
+        self.start_download(&record, &live).await
     }
 
     async fn save_partial(&self, live: &Live) -> Result<(), Error> {
@@ -141,7 +142,7 @@ impl Inner {
 struct Download {
     inner: Arc<Inner>,
     source: Arc<dyn Source>,
-    key: String,
+    request: Request,
     mime: Option<String>,
     category: Category,
     /// The index still says that it failed.
@@ -233,7 +234,7 @@ impl Transfer {
     }
 
     async fn attempt(&mut self) -> Result<(), Stop> {
-        let probe = self.download.source.probe(&self.download.key);
+        let probe = self.download.source.probe(&self.download.request);
         let content = self.or_cancel(probe).await??;
         self.adopt(&content).await?;
         match content.size {
@@ -385,10 +386,10 @@ impl Transfer {
 
     async fn open(&self, start: u64, end: Option<u64>) -> Result<ByteStream, Stop> {
         let version = self.sink.claim.live.progress.borrow().version.clone();
-        let open = self
-            .download
-            .source
-            .open(&self.download.key, start, end, version.as_deref());
+        let open =
+            self.download
+                .source
+                .open(&self.download.request, start, end, version.as_deref());
         Ok(self.or_cancel(open).await??)
     }
 }

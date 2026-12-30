@@ -1,13 +1,13 @@
 //! Fetches files by URL. The key of an origin is the URL itself.
 
 use super::address::is_public;
-use super::{ByteStream, Source, SourceError, SourceInfo};
+use super::{ByteStream, Headers, Request, Source, SourceError, SourceInfo};
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderMap, HeaderName,
-    IF_RANGE, LAST_MODIFIED, RANGE,
+    HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use reqwest::{Client, Response, StatusCode, Url, redirect};
 use std::net::{IpAddr, SocketAddr};
@@ -27,6 +27,9 @@ pub struct HttpConfig {
     pub connect_timeout: Duration,
     /// Longest silence of the server in the middle of an answer.
     pub read_timeout: Duration,
+    pub user_agent: Option<String>,
+    /// Sent with every request; the headers of a file go before them.
+    pub default_headers: Headers,
 }
 
 impl Default for HttpConfig {
@@ -36,6 +39,8 @@ impl Default for HttpConfig {
             max_size: None,
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(30),
+            user_agent: None,
+            default_headers: Headers::default(),
         }
     }
 }
@@ -61,7 +66,11 @@ impl HttpSource {
         let mut builder = Client::builder()
             .redirect(follow)
             .connect_timeout(config.connect_timeout)
-            .read_timeout(config.read_timeout);
+            .read_timeout(config.read_timeout)
+            .default_headers(header_map(&config.default_headers)?);
+        if let Some(name) = config.user_agent {
+            builder = builder.user_agent(name);
+        }
         if !allow_private {
             // A proxy would resolve names itself, past the check.
             builder = builder.no_proxy().dns_resolver(PublicOnly);
@@ -76,12 +85,15 @@ impl HttpSource {
         })
     }
 
-    async fn get(&self, key: &str, headers: HeaderMap) -> Result<Response, SourceError> {
-        let url = Url::parse(key).map_err(|e| SourceError::Permanent(format!("bad URL: {e}")))?;
+    /// `headers` are those of this crate, so they win over the ones of the file.
+    async fn get(&self, request: &Request, headers: HeaderMap) -> Result<Response, SourceError> {
+        let url = Url::parse(&request.key)
+            .map_err(|e| SourceError::Permanent(format!("bad URL: {e}")))?;
         check_url(&url, self.allow_private)?;
         let sent = self
             .client
             .get(url)
+            .headers(header_map(&request.headers)?)
             .headers(headers)
             .header(ACCEPT_ENCODING, "identity")
             .send()
@@ -106,9 +118,9 @@ impl HttpSource {
 
 #[async_trait]
 impl Source for HttpSource {
-    async fn probe(&self, key: &str) -> Result<SourceInfo, SourceError> {
+    async fn probe(&self, request: &Request) -> Result<SourceInfo, SourceError> {
         // Many servers answer HEAD differently or not at all; one byte of GET is reliable.
-        let response = self.get(key, range_header("bytes=0-0")?).await?;
+        let response = self.get(request, range_header("bytes=0-0")?).await?;
         let status = response.status();
         let headers = response.headers();
         let (size, ranges) = match status {
@@ -131,7 +143,7 @@ impl Source for HttpSource {
 
     async fn open(
         &self,
-        key: &str,
+        request: &Request,
         start: u64,
         end: Option<u64>,
         expected: Option<&str>,
@@ -148,7 +160,7 @@ impl Source for HttpSource {
                 validated = true;
             }
         }
-        let response = self.get(key, headers).await?;
+        let response = self.get(request, headers).await?;
         let status = response.status();
         let is_expected = match status {
             // Anything but the asked range must not be written at its offset.
@@ -212,6 +224,23 @@ fn range_header(value: &str) -> Result<HeaderMap, SourceError> {
         .parse()
         .map_err(|_| SourceError::Permanent(format!("bad range {value}")))?;
     Ok(HeaderMap::from_iter([(RANGE, value)]))
+}
+
+fn header_map(headers: &Headers) -> Result<HeaderMap, SourceError> {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers.iter() {
+        // The value may be a secret, and this text goes to the logs and the index.
+        let bad = || SourceError::Permanent(format!("bad header {name:?}"));
+        let parsed = HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad())?;
+        let mut value: HeaderValue = value.parse().map_err(|_| bad())?;
+        value.set_sensitive(true);
+        map.append(parsed, value);
+    }
+    // Which bytes to send and in what form only this source decides.
+    for own in [RANGE, IF_RANGE, ACCEPT_ENCODING] {
+        map.remove(own);
+    }
+    Ok(map)
 }
 
 fn text(headers: &HeaderMap, name: HeaderName) -> Option<String> {

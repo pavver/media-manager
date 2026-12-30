@@ -27,7 +27,7 @@ pub use writer::Writer;
 use crate::cleanup::{Criteria, Plan, Policy};
 use crate::error::Error;
 use crate::ranges::ByteRange;
-use crate::source::Source;
+use crate::source::{Headers, Source};
 use crate::types::{CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
 use index::Index;
 use live::Live;
@@ -91,9 +91,40 @@ impl Store {
     /// Add a file by its origin and start to download it. The same origin in the same namespace
     /// gives the file that is already there.
     pub async fn fetch(&self, origin: Origin, attrs: FileAttrs) -> Result<FileInfo, Error> {
+        self.fetch_by(origin, attrs, None).await
+    }
+
+    /// [`Store::fetch`] with headers for the source, such as `Referer` or `Cookie`. They are kept
+    /// with the file, so that the download can go on after a restart. A file that is already there
+    /// takes them instead of its old ones.
+    pub async fn fetch_with(
+        &self,
+        origin: Origin,
+        attrs: FileAttrs,
+        headers: Headers,
+    ) -> Result<FileInfo, Error> {
+        self.fetch_by(origin, attrs, Some(headers)).await
+    }
+
+    async fn fetch_by(
+        &self,
+        origin: Origin,
+        attrs: FileAttrs,
+        headers: Option<Headers>,
+    ) -> Result<FileInfo, Error> {
         let inner = Arc::clone(&self.inner);
-        let fetch = async move { inner.fetch(origin, attrs).await };
+        let fetch = async move { inner.fetch(origin, attrs, headers).await };
         self.inner.to_end(fetch).await
+    }
+
+    /// Replace the headers for the source, say when a token has expired. A running download takes
+    /// them with its next start: pause and resume it to have that now.
+    pub async fn set_headers(&self, id: FileId, headers: Headers) -> Result<(), Error> {
+        self.inner
+            .index
+            .set_headers(id, &headers)
+            .await
+            .map_err(gone)
     }
 
     /// Register a file that is already on the disk elsewhere. The store never erases it.
@@ -112,7 +143,7 @@ impl Store {
         info.loaded = size;
         info.state = FileState::Complete;
         let _live = self.inner.live.lock().await;
-        Ok(self.inner.add(info).await?.info)
+        Ok(self.inner.add(info, Headers::default()).await?.info)
     }
 
     /// Add a file the application writes itself: generated content or an upload. With a `size`,
@@ -168,7 +199,7 @@ impl Store {
         reader.open_now().await?;
         drop(live);
         if record.info.origin.is_some() {
-            match self.inner.start_download(&record.info, &file).await {
+            match self.inner.start_download(&record, &file).await {
                 // What is loaded can be read without the source.
                 Ok(()) | Err(Error::UnknownSource(_)) => {}
                 Err(error) => return Err(error),

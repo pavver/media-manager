@@ -3,12 +3,11 @@
 use crate::support::*;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use futures_util::StreamExt;
-use media_manager::source::{HttpConfig, HttpSource, Source, SourceError};
+use media_manager::source::{Headers, HttpConfig, HttpSource, Request, Source, SourceError};
 use media_manager::{Category, FileAttrs, FileState, Origin};
 use tempfile::TempDir;
 
@@ -19,7 +18,9 @@ async fn serve() -> String {
     let app = Router::new()
         .route(
             "/ranged",
-            get(|request: Request| async move { ranged(request.headers(), "\"a\"") }),
+            get(
+                |request: axum::extract::Request| async move { ranged(request.headers(), "\"a\"") },
+            ),
         )
         .route(
             "/plain",
@@ -37,7 +38,7 @@ async fn serve() -> String {
         )
         .route(
             "/nameless",
-            get(|request: Request| async move {
+            get(|request: axum::extract::Request| async move {
                 let mut response = ranged(request.headers(), "\"a\"");
                 response.headers_mut().remove(header::ETAG);
                 response
@@ -115,6 +116,10 @@ fn ranged(headers: &HeaderMap, tag: &str) -> Response {
         .into_response()
 }
 
+fn plain(url: impl Into<String>) -> Request {
+    Request::new(url, Headers::default())
+}
+
 fn local() -> HttpSource {
     let config = HttpConfig {
         allow_private: true,
@@ -154,7 +159,7 @@ async fn an_answer_that_is_not_the_asked_range_is_refused() {
     let source = local();
     let open = async |path: &str, version| {
         source
-            .open(&format!("{base}/{path}"), 100, Some(200), version)
+            .open(&plain(format!("{base}/{path}")), 100, Some(200), version)
             .await
             .map(drop)
     };
@@ -166,7 +171,7 @@ async fn an_answer_that_is_not_the_asked_range_is_refused() {
     assert_eq!(open("plain", None).await, Err(SourceError::Changed));
     // Without a named version, another size still gives the change away.
     let version = source
-        .probe(&format!("{base}/nameless"))
+        .probe(&plain(format!("{base}/nameless")))
         .await
         .unwrap()
         .version;
@@ -183,7 +188,7 @@ async fn an_answer_that_is_not_the_asked_range_is_refused() {
 async fn failures_are_told_apart() {
     let base = serve().await;
     let source = local();
-    let probe = async |url: String| source.probe(&url).await.unwrap_err();
+    let probe = async |url: String| source.probe(&plain(url)).await.unwrap_err();
     let permanent = |e: SourceError| matches!(e, SourceError::Permanent(_));
     assert!(permanent(probe(format!("{base}/gone")).await));
     assert!(permanent(probe(format!("{base}/loop")).await));
@@ -233,7 +238,7 @@ async fn private_addresses_are_refused_by_number_and_by_name() {
         format!("http://2130706433:{port}/ranged"),
         format!("http://0x7f.1:{port}/ranged"),
     ] {
-        let error = source.probe(&url).await.unwrap_err();
+        let error = source.probe(&plain(&url)).await.unwrap_err();
         let refused =
             matches!(&error, SourceError::Permanent(why) if why.contains("public internet"));
         assert!(refused, "{url}: {error}");
@@ -252,7 +257,10 @@ async fn a_probe_tells_the_size_and_the_strongest_version() {
         ("dated", Some(1), Some(DATE), false),
         ("empty-ranged", Some(0), None, true),
     ] {
-        let info = source.probe(&format!("{base}/{path}")).await.unwrap();
+        let info = source
+            .probe(&plain(format!("{base}/{path}")))
+            .await
+            .unwrap();
         assert_eq!((info.size, info.ranges), (size, ranges), "{path}");
         if version.is_some() || size.is_none() {
             assert_eq!(info.version.as_deref(), version, "{path}");
@@ -265,12 +273,14 @@ async fn the_rest_of_a_file_can_be_asked_without_its_end() {
     let base = serve().await;
     let source = local();
     let url = format!("{base}/ranged");
+    let url = plain(url);
     let rest = source.open(&url, 2_000_000, None, Some("\"a\""));
     let rest: Vec<_> = rest.await.unwrap().collect().await;
     let rest: Vec<u8> = rest.into_iter().flat_map(Result::unwrap).collect();
     assert!(rest == content(SIZE)[2_000_000..]);
     for refusing in ["plain", "empty-ranged"] {
         let url = format!("{base}/{refusing}");
+        let url = plain(url);
         let refused = source.open(&url, 100, None, None);
         assert_eq!(refused.await.map(drop), Err(SourceError::Changed));
     }
@@ -290,12 +300,91 @@ async fn a_file_of_exactly_the_largest_size_is_taken() {
     let exact = with_most(SIZE as u64);
     for path in ["ranged", "plain", "unsized"] {
         let url = format!("{base}/{path}");
-        let version = exact.probe(&url).await.unwrap().version;
-        let body = exact.open(&url, 0, None, version.as_deref()).await.unwrap();
+        let version = exact.probe(&plain(&url)).await.unwrap().version;
+        let body = exact
+            .open(&plain(url), 0, None, version.as_deref())
+            .await
+            .unwrap();
         assert!(body.collect::<Vec<_>>().await.iter().all(Result::is_ok));
     }
     let less = with_most(SIZE as u64 - 1);
     // Known at once, before a byte is taken.
-    let refused = less.probe(&format!("{base}/plain")).await;
+    let refused = less.probe(&plain(format!("{base}/plain"))).await;
     assert!(matches!(refused, Err(SourceError::Permanent(_))));
+}
+
+const HEADERS: [(&str, &str); 4] = [
+    ("Referer", "https://books.example/1"),
+    ("Cookie", "session=1"),
+    ("Authorization", "Bearer 1"),
+    // Only the source may say which bytes it wants.
+    ("Range", "bytes=5-6"),
+];
+
+/// Answers with the headers it got, one on a line, and sends `/away` to `elsewhere`.
+async fn mirror(elsewhere: String) -> String {
+    let app = Router::new()
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                let line = |(name, value): (&header::HeaderName, &HeaderValue)| {
+                    format!("{name}: {}\n", value.to_str().unwrap())
+                };
+                headers.iter().map(line).collect::<String>()
+            }),
+        )
+        .route(
+            "/away",
+            get(|| async move { Redirect::temporary(&elsewhere) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}/")
+}
+
+#[tokio::test]
+async fn headers_reach_the_server_but_secrets_do_not_follow_a_redirect_to_another() {
+    let elsewhere = mirror(String::new()).await;
+    let base = mirror(elsewhere).await;
+    let config = HttpConfig {
+        allow_private: true,
+        user_agent: Some("books/1".into()),
+        default_headers: [("X-App", "books"), ("Referer", "https://books.example/")].into(),
+        ..Default::default()
+    };
+    let source = HttpSource::new(config).unwrap();
+    let seen = async |url: String| {
+        let request = Request::new(url, HEADERS.into());
+        let body = source.open(&request, 0, None, None).await.unwrap();
+        let body: Vec<_> = body.map(|chunk| chunk.unwrap().to_vec()).collect().await;
+        String::from_utf8(body.concat()).unwrap()
+    };
+    let here = seen(base.clone()).await;
+    for line in [
+        "referer: https://books.example/1\n",
+        "cookie: session=1\n",
+        "authorization: Bearer 1\n",
+        "user-agent: books/1\n",
+        "x-app: books\n",
+        "accept-encoding: identity\n",
+    ] {
+        assert!(here.contains(line), "{line} is not in {here}");
+    }
+    assert!(!here.contains("range:"), "{here}");
+    let there = seen(format!("{base}away")).await;
+    assert!(there.contains("x-app: books\n"), "{there}");
+    assert!(
+        !there.contains("cookie") && !there.contains("authorization"),
+        "{there}"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_header_is_refused_without_telling_its_value() {
+    let source = local();
+    let request = Request::new("http://127.0.0.1:1/", [("Cookie", "secret\n")].into());
+    let error = source.probe(&request).await.unwrap_err();
+    assert!(matches!(&error, SourceError::Permanent(why) if why.contains("Cookie")));
+    assert!(!format!("{error:?} {request:?}").contains("secret"));
 }

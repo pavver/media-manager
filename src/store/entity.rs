@@ -30,6 +30,9 @@ pub(super) mod file {
         pub origin_key: Option<String>,
         #[sea_orm(column_type = "Text", nullable)]
         pub version: Option<String>,
+        /// JSON of the headers to send to the source.
+        #[sea_orm(column_type = "Text", nullable)]
+        pub headers: Option<String>,
         /// Set for an external file; a managed one lies where its id says.
         #[sea_orm(column_type = "Text", nullable)]
         pub external_path: Option<String>,

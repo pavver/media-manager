@@ -7,6 +7,7 @@ use super::remove::RemoveBy;
 use super::{Event, Inner, ListQuery, Writer, now_ms};
 use crate::error::Error;
 use crate::ranges::RangeSet;
+use crate::source::Headers;
 use crate::types::{CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -38,7 +39,7 @@ impl Inner {
     }
 
     /// Insert a new file.
-    pub(super) async fn add(&self, info: FileInfo) -> Result<Record, Error> {
+    pub(super) async fn add(&self, info: FileInfo, headers: Headers) -> Result<Record, Error> {
         if let Some(parent) = info.attrs.parent {
             self.index.get(parent).await?;
         }
@@ -46,7 +47,11 @@ impl Inner {
             (FileState::Complete, Some(size)) => RangeSet::full(size),
             _ => RangeSet::default(),
         };
-        let record = Record { info, ranges };
+        let record = Record {
+            info,
+            ranges,
+            headers,
+        };
         self.index.insert(&record).await?;
         self.emit(Event::Added { id: record.info.id });
         Ok(record)
@@ -85,28 +90,34 @@ impl Inner {
         self: &Arc<Self>,
         origin: Origin,
         attrs: FileAttrs,
+        headers: Option<Headers>,
     ) -> Result<FileInfo, Error> {
         if !self.sources.contains_key(&origin.source) {
             return Err(Error::UnknownSource(origin.source));
         }
         let mut live = self.live.lock().await;
         let id = match self.index.find_origin(&attrs.namespace, &origin).await? {
-            Some(id) => id,
+            Some(id) => {
+                if let Some(headers) = &headers {
+                    self.index.set_headers(id, headers).await?;
+                }
+                id
+            }
             None => {
                 let mut info = self.new_info(attrs, CopyKind::Replaceable);
                 info.origin = Some(origin);
-                self.add(info).await?.info.id
+                self.add(info, headers.unwrap_or_default()).await?.info.id
             }
         };
         let (record, file) = self.share(&mut live, id).await?;
         drop(live);
-        self.start_download(&record.info, &file).await?;
+        self.start_download(&record, &file).await?;
         self.info(id).await
     }
 
     pub(super) async fn write_new(self: &Arc<Self>, info: FileInfo) -> Result<Writer, Error> {
         let mut live = self.live.lock().await;
-        let id = self.add(info).await?.info.id;
+        let id = self.add(info, Headers::default()).await?.info.id;
         let (_, file) = self.share(&mut live, id).await?;
         let claim = file.claim(Role::Application, &self.stop);
         drop(live);

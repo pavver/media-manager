@@ -44,8 +44,8 @@ pub enum Error {
     InUse(PathBuf),
     #[error("{dir} does not belong to this database: {reason}")]
     WrongDirectory { dir: PathBuf, reason: &'static str },
-    #[error("the database has schema version {0}, newer than this crate knows")]
-    NewerSchema(String),
+    #[error("the database has schema version {found}, and this crate needs {needed}")]
+    OtherSchema { found: String, needed: &'static str },
     #[error("bad record in the database: {0}")]
     Corrupt(String),
     #[error("the store is closed")]

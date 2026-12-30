@@ -1,7 +1,7 @@
 //! Downloads: reading while loading, seeking, failures and changes of the source.
 
 use crate::support::*;
-use media_manager::source::SourceError;
+use media_manager::source::{Headers, SourceError};
 use media_manager::{Category, Error, Event, FileAttrs, FileState, ListQuery};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -483,4 +483,45 @@ async fn a_whole_answer_cut_short_is_asked_again() {
     wait_until(&store, id, |i| i.state == FileState::Complete).await;
     assert!(read_all(store.read(id, ..).await.unwrap()).await.unwrap() == bytes);
     assert_eq!(source.opened(), [(0, None), (0, None)]);
+}
+
+#[tokio::test]
+async fn headers_stay_with_the_file_over_a_restart_until_they_are_replaced() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(2 * MB));
+    // Every stream sends one piece and hangs.
+    source.allow(100_000);
+    let headers = |value: &str| Headers::from([("Referer", value)]);
+    let store = open_with(&dir, &source).await;
+    let attrs = FileAttrs::default();
+    let started = store.fetch_with(origin(), attrs.clone(), headers("1"));
+    let id = started.await.unwrap().id;
+    wait_until(&store, id, |i| i.loaded > 0).await;
+    store.close().await;
+
+    let store = open_with(&dir, &source).await;
+    let wait_for_opens = async |count| {
+        while source.headers().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    store.resume(id).await.unwrap();
+    wait_for_opens(2).await;
+    store.pause(id).await.unwrap();
+    store.set_headers(id, headers("2")).await.unwrap();
+    store.resume(id).await.unwrap();
+    wait_for_opens(3).await;
+    store.pause(id).await.unwrap();
+    // Asked without headers, the file keeps those it has.
+    store.fetch(origin(), attrs.clone()).await.unwrap();
+    wait_for_opens(4).await;
+    store.pause(id).await.unwrap();
+    source.allow(usize::MAX);
+    store
+        .fetch_with(origin(), attrs, headers("3"))
+        .await
+        .unwrap();
+    wait_until(&store, id, |i| i.state == FileState::Complete).await;
+    let sent = ["1", "1", "2", "2", "3"].map(headers);
+    assert_eq!(source.headers(), sent);
 }

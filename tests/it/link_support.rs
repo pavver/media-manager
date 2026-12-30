@@ -7,7 +7,7 @@ use media_manager::link::{
     MediaServer, MediaService, MissingParts, NewContent, NewFile, PlayFile, RemoteFiles,
     RemoveFile, StatFile, WritePart,
 };
-use media_manager::source::{ByteStream, Source, SourceError, SourceInfo};
+use media_manager::source::{ByteStream, Request, Source, SourceError, SourceInfo};
 use media_manager::{DownloadConfig, FileAttrs, Store};
 use pv_link::auth::{AuthDecision, ClientAuth, ServerAuth};
 use pv_link::client::{ConstantBackoff, Endpoint, EndpointId, EndpointKind, ServerProfile};
@@ -213,19 +213,19 @@ pub struct Asked {
 
 #[async_trait]
 impl Source for Asked {
-    async fn probe(&self, key: &str) -> Result<SourceInfo, SourceError> {
-        self.server.probe(key).await
+    async fn probe(&self, request: &Request) -> Result<SourceInfo, SourceError> {
+        self.server.probe(request).await
     }
 
     async fn open(
         &self,
-        key: &str,
+        request: &Request,
         start: u64,
         end: Option<u64>,
         version: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         self.starts.lock().unwrap().push(start);
-        self.server.open(key, start, end, version).await
+        self.server.open(request, start, end, version).await
     }
 }
 
