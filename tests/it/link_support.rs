@@ -168,15 +168,29 @@ impl TestServer {
         connections.len()
     }
 
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
     pub fn connect(&self, user: &'static str) -> Arc<ProtocolClient<App>> {
+        self.connect_by(self.addr, user, Duration::from_secs(5))
+    }
+
+    /// Connect to something at `addr` that passes the bytes on to the server.
+    pub fn connect_by(
+        &self,
+        addr: SocketAddr,
+        user: &'static str,
+        request_timeout: Duration,
+    ) -> Arc<ProtocolClient<App>> {
         let mut config = ClientConfig::new("MEDIA-TEST", "1").unwrap();
         config.backoff = Arc::new(ConstantBackoff::new(Duration::from_millis(20)));
-        config.request_timeout = Duration::from_secs(5);
+        config.request_timeout = request_timeout;
         let keys = Arc::new(MemoryKeyStore::new());
         let transport = Arc::new(TransportClient::new(config, Arc::new(Name(user)), keys));
         let endpoint = Endpoint {
             id: EndpointId::new("local"),
-            url: format!("ws://{}", self.addr),
+            url: format!("ws://{addr}"),
             kind: EndpointKind::Remote,
             enabled: true,
         };

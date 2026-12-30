@@ -17,7 +17,7 @@ use pv_protocol_core::{CallError, CoreError, ProtocolClient};
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 type Client = Arc<ProtocolClient<App>>;
@@ -441,7 +441,14 @@ async fn a_client_does_only_what_the_application_allows() {
     let link = LinkSigner::new(&SECRET).verify(&token).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     assert_eq!(link.file, id);
-    assert!(link.expires_at <= (now + LONGEST_LINK).as_secs());
+    let longest = (now + LONGEST_LINK).as_secs();
+    assert!((longest - 5..=longest).contains(&link.expires_at));
+
+    // What the server downloads by itself nobody may write.
+    let parts = ann.call(MissingParts { id }).await;
+    assert_eq!(parts, Err(CallError::Domain(FileError::NotWritable)));
+    let content = ann.call(StatFile { id }).await.unwrap();
+    assert_eq!(content.version.as_deref(), Some("1"));
 
     store.set_locked(id, true).await.unwrap();
     let locked = ann.call(RemoveFile { id }).await.unwrap_err();
@@ -475,7 +482,9 @@ async fn failures_the_client_can_do_nothing_about_are_told_at_once() {
     let id = cache(&phone, &view).await;
     let failed = wait_until(&phone, id, |i| i.state == FileState::Failed).await;
     assert_eq!(failed.last_error.as_deref(), Some("not found"));
+    let began = Instant::now();
     let gone = upload(&client, view.id, |_| async { Ok(Bytes::new()) }).await;
+    assert!(began.elapsed() < Duration::from_secs(1));
     let not_found = CallError::Core(CoreError::NotFound);
     assert!(matches!(gone, Err(UploadError::Call(error)) if error == not_found));
 }

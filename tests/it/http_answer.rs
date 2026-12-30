@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, Response};
 use axum::routing::any;
 use media_manager::http::{Disposition, FileBody, LinkSigner, serve_link};
-use media_manager::{CopyKind, FileAttrs, FileId, Store};
+use media_manager::{CopyKind, FileAttrs, FileId, FileState, Origin, Store};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -330,4 +330,47 @@ async fn bytes_that_cannot_come_are_refused_before_the_answer_begins() {
     assert_eq!(there.bytes().await.unwrap(), [1; 40][..]);
     let missing = server.get(id, &[("range", "bytes=60-")]).await;
     assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn an_empty_file_is_served_even_when_a_range_is_asked() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let empty = put(&store, attrs("audio/mpeg"), CopyKind::Sole, b"").await;
+    let server = Server::start(&store).await;
+    let answer = server.get(empty.id, &[("range", "bytes=0-")]).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(header(&answer, "content-length"), "0");
+}
+
+#[tokio::test]
+async fn a_tag_names_the_bytes_and_is_left_out_when_they_may_change() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(1000));
+    let store = open_with(&dir, &source).await;
+    let server = Server::start(&store).await;
+    let tag = async |id| header(&server.get(id, &[]).await, "etag").to_owned();
+
+    let fetch = async |key| {
+        let origin = Origin::new("fake", key);
+        let id = store.fetch(origin, attrs("audio/mpeg")).await.unwrap().id;
+        wait_until(&store, id, |i| i.state == FileState::Complete).await;
+        id
+    };
+    let first = tag(fetch("1").await).await;
+    let written = put(&store, attrs("audio/mpeg"), CopyKind::Sole, b"x").await;
+    let written = tag(written.id).await;
+    assert!(!first.is_empty() && !written.is_empty() && first != written);
+
+    let outside = dir.path().join("outside");
+    std::fs::write(&outside, b"x").unwrap();
+    let copy = CopyKind::Sole;
+    let outside = store.import(&outside, attrs("audio/mpeg"), copy).await;
+    assert_eq!(tag(outside.unwrap().id).await, "");
+    let mut writer = store
+        .create(attrs("audio/mpeg"), copy, Some(2))
+        .await
+        .unwrap();
+    writer.write(b"x").await.unwrap();
+    assert_eq!(tag(writer.id()).await, "");
 }

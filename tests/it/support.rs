@@ -69,17 +69,16 @@ pub async fn read_some(mut reader: Reader, len: usize) -> Result<Vec<u8>, Error>
 
 /// Wait until the file gets where the test needs it.
 pub async fn wait_until(store: &Store, id: FileId, ready: impl Fn(&FileInfo) -> bool) -> FileInfo {
-    let wait = async {
-        loop {
-            let info = store.get(id).await.unwrap();
-            if ready(&info) {
-                return info;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    // Only against a hang: encryption is slow in a debug build on a busy machine.
+    let limit = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let info = store.get(id).await.unwrap();
+        if ready(&info) {
+            return info;
         }
-    };
-    let waited = tokio::time::timeout(Duration::from_secs(10), wait).await;
-    waited.expect("the file did not get there in 10 seconds")
+        assert!(tokio::time::Instant::now() < limit, "stuck at {info:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[derive(Clone)]

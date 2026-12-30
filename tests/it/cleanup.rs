@@ -159,6 +159,10 @@ async fn custom_criteria_need_the_application() {
     let store = open(&dir).await;
     let refused = store.set_cleanup(policy(vec![custom.clone()]));
     assert!(matches!(refused, Err(Error::NoCriteria)));
+    let mut nested = custom.clone();
+    nested.select = Filter::All(vec![Filter::Any(vec![Filter::Custom("keep".into())])]);
+    let refused = store.set_cleanup(policy(vec![nested]));
+    assert!(matches!(refused, Err(Error::NoCriteria)));
     let twins = vec![rule("a", Trigger::Count(1), vec![]); 2];
     let refused = store.set_cleanup(policy(twins));
     assert!(matches!(refused, Err(Error::DuplicateRule(name)) if name == "a"));

@@ -175,5 +175,7 @@ mod tests {
         let mut ranges = set(&[(0, 10), (20, 30), (40, 50)]);
         ranges.truncate(25);
         assert_eq!(ranges, set(&[(0, 10), (20, 25)]));
+        ranges.truncate(20);
+        assert_eq!(ranges, set(&[(0, 10)]));
     }
 }

@@ -2,9 +2,10 @@
 
 use crate::support::*;
 use media_manager::{
-    ByteRange, Category, CopyKind, Error, FileAttrs, FileState, ListQuery, Origin, Ownership,
+    ByteRange, Category, CopyKind, Error, Event, FileAttrs, FileState, ListQuery, Origin, Ownership,
 };
 use serde_json::json;
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn named(namespace: &str) -> FileAttrs {
@@ -387,4 +388,59 @@ async fn a_recording_has_no_gaps_and_a_locked_one_is_never_lost() {
     assert_eq!(info.size, Some(0));
     store.set_locked(id, false).await.unwrap();
     store.remove(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_read_is_remembered_and_a_writer_cannot_be_paused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let info = put(&store, FileAttrs::default(), CopyKind::Sole, b"x").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(store.read(info.id, ..).await.unwrap());
+    let read = store.get(info.id).await.unwrap();
+    assert!(read.accessed_at > info.accessed_at);
+
+    let (attrs, copy) = (FileAttrs::default(), CopyKind::Sole);
+    let mut writer = store.create(attrs, copy, Some(2)).await.unwrap();
+    let paused = store.pause(writer.id()).await;
+    assert!(matches!(paused, Err(Error::Busy(_))));
+    writer.write(b"ab").await.unwrap();
+    writer.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_is_told_seldom_but_to_the_last_byte() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let mut events = store.events();
+    let (attrs, copy) = (FileAttrs::default(), CopyKind::Sole);
+    let mut writer = store.create(attrs, copy, Some(1000)).await.unwrap();
+    for _ in 0..200 {
+        writer.write(b"x").await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::Progress { loaded, .. } = event {
+            told.push(loaded);
+        }
+    }
+    assert_eq!(told.last(), Some(&200));
+    assert!(told.len() < 50, "{} times", told.len());
+}
+
+#[tokio::test]
+async fn a_new_database_takes_an_empty_directory_but_no_store_takes_that_of_another() {
+    let dir = TempDir::new().unwrap();
+    open(&dir).await.close().await;
+    // As after a crash before the database learned the mark.
+    connect(dir.path()).await.unwrap().close().await;
+
+    let other = TempDir::new().unwrap();
+    open(&other).await.close().await;
+    let stolen = dir.path().join("store");
+    std::fs::remove_dir_all(&stolen).unwrap();
+    std::fs::rename(other.path().join("store"), &stolen).unwrap();
+    let wrong = builder(dir.path()).await.build().await;
+    assert!(matches!(wrong.map(drop), Err(Error::WrongDirectory { .. })));
 }

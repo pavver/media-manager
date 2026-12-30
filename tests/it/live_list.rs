@@ -26,7 +26,8 @@ async fn until(
             }
         }
     };
-    let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    // Only against a hang: encryption is slow in a debug build on a busy machine.
+    let waited = tokio::time::timeout(Duration::from_secs(20), wait).await;
     waited.expect("the list did not change as it should")
 }
 
@@ -79,7 +80,7 @@ async fn a_window_far_down_a_heavy_list_is_not_empty() {
     let store = open(&dir).await;
     // Together more than one message may carry.
     let meta = serde_json::json!("x".repeat(15 * 1024));
-    for _ in 0..150 {
+    for _ in 0..300 {
         let heavy = FileAttrs {
             owner: Some("bob".into()),
             meta: meta.clone(),
@@ -88,13 +89,16 @@ async fn a_window_far_down_a_heavy_list_is_not_empty() {
         put(&store, heavy, CopyKind::Sole, b"x").await;
     }
     let all = store.list(&ListQuery::default()).await.unwrap();
-    let last: Vec<FileId> = all[145..].iter().map(|file| file.id).collect();
+    let last: Vec<FileId> = all[295..].iter().map(|file| file.id).collect();
 
     let server = TestServer::start(&store).await;
     let client = server.connect("bob");
-    let mut list = client.watch::<Files>(FilesQuery::default(), 5).unwrap();
-    list.set_window(145, 5);
-    let far = until(&mut list, |_, offset| offset == 145).await;
+    let mut list = client.watch::<Files>(FilesQuery::default(), 300).unwrap();
+    // As many as fit come, instead of a message that is never delivered.
+    let shown = until(&mut list, |_, _| true).await;
+    assert!(shown.len() > 100 && shown.len() < 300, "{}", shown.len());
+    list.set_window(295, 5);
+    let far = until(&mut list, |_, offset| offset == 295).await;
     assert_eq!(ids(&far), last);
 }
 

@@ -3,7 +3,7 @@
 
 use crate::support::*;
 use media_manager::{CopyKind, Error, FileAttrs, FileId, FileInfo, FileState, ListQuery};
-use sea_orm::{ConnectionTrait, DatabaseConnection};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use std::fs;
 use tempfile::TempDir;
 
@@ -147,4 +147,76 @@ async fn unknown_files_are_reported_and_erased_only_on_request() {
         std::slice::from_ref(&stray)
     );
     assert!(!stray.exists() && info.path.exists());
+}
+
+#[tokio::test]
+async fn a_locked_recording_stays_in_the_list_even_without_its_bytes() {
+    let dir = TempDir::new().unwrap();
+    let (empty, lost) = (closed_with(&dir, b"").await, closed_with(&dir, b"").await);
+    fs::remove_file(&lost.path).unwrap();
+    for id in [empty.id, lost.id] {
+        patch(&dir, id, "state = 1, size = NULL, locked = 1").await;
+    }
+    let store = open(&dir).await;
+    let state = async |id| store.get(id).await.unwrap().state;
+    assert_eq!(state(empty.id).await, FileState::Complete);
+    assert_eq!(state(lost.id).await, FileState::Missing);
+}
+
+#[tokio::test]
+async fn a_file_that_came_back_different_is_still_missing() {
+    let dir = TempDir::new().unwrap();
+    let info = closed_with(&dir, b"right").await;
+    fs::remove_file(&info.path).unwrap();
+    open(&dir).await.close().await;
+    fs::write(&info.path, b"wrong size").unwrap();
+    let store = open(&dir).await;
+    assert_eq!(store.recovery().missing, [info.id]);
+}
+
+#[tokio::test]
+async fn an_unfinished_upload_does_not_get_in_the_way_of_resuming_downloads() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(MB));
+    source.allow(MB / 2);
+    let store = open_with(&dir, &source).await;
+    let fetched = store
+        .fetch(origin(), FileAttrs::default())
+        .await
+        .unwrap()
+        .id;
+    wait_until(&store, fetched, |i| i.loaded == MB as u64 / 2).await;
+    let (attrs, copy) = (FileAttrs::default(), CopyKind::Sole);
+    let writer = store.create(attrs, copy, Some(5)).await.unwrap();
+    writer.close().await.unwrap();
+    store.close().await;
+    source.allow(usize::MAX);
+    let builder = builder(dir.path()).await.source("fake", source);
+    let store = builder.auto_resume(true).build().await.unwrap();
+    wait_until(&store, fetched, |i| i.state == FileState::Complete).await;
+}
+
+/// What the index would still know after a crash right now.
+async fn saved(dir: &TempDir, id: FileId) -> String {
+    let db = media_manager::connect_sqlite(dir.path().join("index.db"));
+    let db = db.await.unwrap();
+    let id = id.to_string().replace('-', "");
+    let sql = format!("SELECT ranges FROM media_files WHERE hex(id) = upper('{id}')");
+    let row = db.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql));
+    let ranges = row.await.unwrap().unwrap().try_get("", "ranges");
+    ranges.unwrap()
+}
+
+#[tokio::test]
+async fn what_is_written_is_saved_on_request_and_every_few_megabytes() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let (attrs, copy) = (FileAttrs::default(), CopyKind::Sole);
+    let size = Some(9 * MB as u64);
+    let mut writer = store.create(attrs, copy, size).await.unwrap();
+    writer.write(b"first").await.unwrap();
+    writer.save().await.unwrap();
+    assert!(saved(&dir, writer.id()).await.contains("\"end\":5}"));
+    writer.write(&content(5 * MB)).await.unwrap();
+    assert!(saved(&dir, writer.id()).await.contains("5242885"));
 }

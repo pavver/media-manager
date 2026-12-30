@@ -4,9 +4,10 @@ use crate::support::*;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
+use futures_util::StreamExt;
 use media_manager::source::{HttpConfig, HttpSource, Source, SourceError};
 use media_manager::{Category, FileAttrs, FileState, Origin};
 use tempfile::TempDir;
@@ -42,6 +43,24 @@ async fn serve() -> String {
                 response
             }),
         )
+        .route("/weak", get(|| async { weak(None) }))
+        .route("/dated", get(|| async { weak(Some(DATE)) }))
+        .route(
+            "/empty-ranged",
+            get(|| async {
+                let place = [(header::CONTENT_RANGE, "bytes */0")];
+                (StatusCode::RANGE_NOT_SATISFIABLE, place)
+            }),
+        )
+        .route(
+            "/broken-ranged",
+            get(|| async { StatusCode::RANGE_NOT_SATISFIABLE }),
+        )
+        .route(
+            "/too-often",
+            get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+        )
+        .route("/too-slow", get(|| async { StatusCode::REQUEST_TIMEOUT }))
         .route("/empty", get(|| async { "" }))
         .route("/gone", get(|| async { StatusCode::NOT_FOUND }))
         .route("/busy", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
@@ -60,6 +79,17 @@ async fn serve() -> String {
     format!("http://{address}")
 }
 
+const DATE: &str = "Wed, 30 Dec 2026 10:00:00 GMT";
+
+/// An answer whose tag does not promise equal bytes.
+fn weak(date: Option<&'static str>) -> Response {
+    let mut response = ([(header::ETAG, "W/\"a\"")], "x").into_response();
+    if let Some(date) = date.map(HeaderValue::from_static) {
+        response.headers_mut().insert(header::LAST_MODIFIED, date);
+    }
+    response
+}
+
 fn ranged(headers: &HeaderMap, tag: &str) -> Response {
     let bytes = content(SIZE);
     let wanted = headers.get(header::IF_RANGE).is_none_or(|v| v == tag);
@@ -70,7 +100,7 @@ fn ranged(headers: &HeaderMap, tag: &str) -> Response {
     let (start, end) = range.to_str().unwrap()["bytes=".len()..]
         .split_once('-')
         .unwrap();
-    let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+    let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap_or(SIZE - 1));
     let place = format!("bytes {start}-{end}/{SIZE}");
     let headers = [
         (header::ETAG, tag),
@@ -105,6 +135,7 @@ async fn files_of_every_kind_of_server_arrive_whole() {
         ("plain", SIZE, Category::Video),
         ("unsized", SIZE, Category::Other),
         ("empty", 0, Category::Document),
+        ("empty-ranged", 0, Category::Other),
     ] {
         let origin = Origin::new("http", format!("{base}/{path}"));
         let info = store.fetch(origin, FileAttrs::default()).await.unwrap();
@@ -159,7 +190,10 @@ async fn failures_are_told_apart() {
     assert!(permanent(probe(format!("{base}/to-file")).await));
     assert!(permanent(probe("file:///etc/passwd".into()).await));
     assert!(permanent(probe("not a url".into()).await));
-    assert!(!permanent(probe(format!("{base}/busy")).await));
+    assert!(permanent(probe(format!("{base}/broken-ranged")).await));
+    for passing in ["busy", "too-often", "too-slow"] {
+        assert!(!permanent(probe(format!("{base}/{passing}")).await));
+    }
     assert!(!permanent(probe("http://127.0.0.1:1/".into()).await));
 }
 
@@ -204,4 +238,64 @@ async fn private_addresses_are_refused_by_number_and_by_name() {
             matches!(&error, SourceError::Permanent(why) if why.contains("public internet"));
         assert!(refused, "{url}: {error}");
     }
+}
+
+#[tokio::test]
+async fn a_probe_tells_the_size_and_the_strongest_version() {
+    let base = serve().await;
+    let source = local();
+    for (path, size, version, ranges) in [
+        ("ranged", Some(SIZE as u64), Some("\"a\""), true),
+        ("plain", Some(SIZE as u64), Some("size 2097152"), false),
+        ("unsized", None, None, false),
+        ("weak", Some(1), Some("W/\"a\""), false),
+        ("dated", Some(1), Some(DATE), false),
+        ("empty-ranged", Some(0), None, true),
+    ] {
+        let info = source.probe(&format!("{base}/{path}")).await.unwrap();
+        assert_eq!((info.size, info.ranges), (size, ranges), "{path}");
+        if version.is_some() || size.is_none() {
+            assert_eq!(info.version.as_deref(), version, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_rest_of_a_file_can_be_asked_without_its_end() {
+    let base = serve().await;
+    let source = local();
+    let url = format!("{base}/ranged");
+    let rest = source.open(&url, 2_000_000, None, Some("\"a\""));
+    let rest: Vec<_> = rest.await.unwrap().collect().await;
+    let rest: Vec<u8> = rest.into_iter().flat_map(Result::unwrap).collect();
+    assert!(rest == content(SIZE)[2_000_000..]);
+    for refusing in ["plain", "empty-ranged"] {
+        let url = format!("{base}/{refusing}");
+        let refused = source.open(&url, 100, None, None);
+        assert_eq!(refused.await.map(drop), Err(SourceError::Changed));
+    }
+}
+
+#[tokio::test]
+async fn a_file_of_exactly_the_largest_size_is_taken() {
+    let base = serve().await;
+    let with_most = |max_size| {
+        let config = HttpConfig {
+            allow_private: true,
+            max_size: Some(max_size),
+            ..Default::default()
+        };
+        HttpSource::new(config).unwrap()
+    };
+    let exact = with_most(SIZE as u64);
+    for path in ["ranged", "plain", "unsized"] {
+        let url = format!("{base}/{path}");
+        let version = exact.probe(&url).await.unwrap().version;
+        let body = exact.open(&url, 0, None, version.as_deref()).await.unwrap();
+        assert!(body.collect::<Vec<_>>().await.iter().all(Result::is_ok));
+    }
+    let less = with_most(SIZE as u64 - 1);
+    // Known at once, before a byte is taken.
+    let refused = less.probe(&format!("{base}/plain")).await;
+    assert!(matches!(refused, Err(SourceError::Permanent(_))));
 }

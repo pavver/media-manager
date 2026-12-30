@@ -15,6 +15,8 @@ mod link;
 mod link_support;
 #[cfg(feature = "link-server")]
 mod live_list;
+#[cfg(feature = "link-server")]
+mod mobile_network;
 mod recovery;
 mod stress;
 mod support;

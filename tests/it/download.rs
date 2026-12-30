@@ -209,12 +209,17 @@ async fn a_source_without_ranges_or_size_is_read_from_the_start() {
 #[tokio::test]
 async fn a_broken_stream_of_unknown_size_goes_on_where_it_stopped() {
     // Without a version nothing says that the bytes are still the same.
-    for (version, again) in [(Some("1"), 700_000), (None, 0)] {
+    for (version, ranges, again) in [
+        (Some("1"), true, 700_000),
+        (Some("1"), false, 0),
+        (None, true, 0),
+    ] {
         let dir = TempDir::new().unwrap();
         let bytes = content(2 * MB);
         let source = Fake::new(bytes.clone())
             .describe(|info| {
                 info.size = None;
+                info.ranges = ranges;
                 info.version = version.map(str::to_owned);
             })
             .fault(Fault::BreakAfter(700_000));
@@ -420,4 +425,62 @@ async fn a_retried_download_goes_on_after_a_restart() {
     let builder = builder(dir.path()).await.source("fake", source.clone());
     let store = builder.auto_resume(true).build().await.unwrap();
     wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+}
+
+#[tokio::test]
+async fn a_change_is_noticed_by_the_size_or_the_version_alone() {
+    let other: Vec<u8> = content(2 * MB).iter().map(|b| !b).collect();
+    for (new, version) in [(&other[..MB + 1], "1"), (&other[..], "2")] {
+        let dir = TempDir::new().unwrap();
+        let source = Fake::new(content(2 * MB));
+        source.allow(MB);
+        let store = open_with(&dir, &source).await;
+        let id = store
+            .fetch(origin(), FileAttrs::default())
+            .await
+            .unwrap()
+            .id;
+        wait_until(&store, id, |i| i.loaded == MB as u64).await;
+        store.pause(id).await.unwrap();
+        source.change(new.to_vec(), version);
+        source.allow(usize::MAX);
+        store.resume(id).await.unwrap();
+        wait_until(&store, id, |i| i.state == FileState::Complete).await;
+        assert!(read_all(store.read(id, ..).await.unwrap()).await.unwrap() == new);
+    }
+}
+
+#[tokio::test]
+async fn content_that_never_stops_changing_fails_the_download() {
+    let dir = TempDir::new().unwrap();
+    let mut source = Fake::new(content(MB));
+    for _ in 0..20 {
+        source = source.fault(Fault::Refuse(SourceError::Changed));
+    }
+    let store = open_with(&dir, &source).await;
+    let id = store
+        .fetch(origin(), FileAttrs::default())
+        .await
+        .unwrap()
+        .id;
+    wait_until(&store, id, |i| i.state == FileState::Failed).await;
+    assert_eq!(source.opened().len(), 4);
+}
+
+#[tokio::test]
+async fn a_whole_answer_cut_short_is_asked_again() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(MB);
+    let source = Fake::new(bytes.clone())
+        .describe(|info| info.ranges = false)
+        .fault(Fault::CloseAfter(500_000));
+    let store = open_with(&dir, &source).await;
+    let id = store
+        .fetch(origin(), FileAttrs::default())
+        .await
+        .unwrap()
+        .id;
+    wait_until(&store, id, |i| i.state == FileState::Complete).await;
+    assert!(read_all(store.read(id, ..).await.unwrap()).await.unwrap() == bytes);
+    assert_eq!(source.opened(), [(0, None), (0, None)]);
 }
