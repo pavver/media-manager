@@ -1,0 +1,342 @@
+//! Downloads: reading while loading, seeking, failures and changes of the source.
+
+use crate::support::*;
+use media_manager::source::SourceError;
+use media_manager::{Category, Error, Event, FileAttrs, FileState, ListQuery};
+use std::time::Duration;
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn a_download_can_be_read_while_it_loads() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(3 * MB);
+    let source = Fake::new(bytes.clone());
+    source.allow(MB);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let mut reader = store.read(info.id, ..).await.unwrap();
+    assert_eq!(reader.size().await.unwrap(), Some(3 * MB as u64));
+    let mut got = Vec::new();
+    while got.len() < MB {
+        got.extend_from_slice(&reader.next().await.unwrap().unwrap());
+    }
+    let blocked = tokio::time::timeout(Duration::from_millis(50), reader.next()).await;
+    assert!(
+        blocked.is_err(),
+        "the source has sent only the first megabyte"
+    );
+    assert_eq!(store.get(info.id).await.unwrap().state, FileState::Partial);
+    source.allow(usize::MAX);
+    got.extend(read_all(reader).await.unwrap());
+    assert!(got == bytes);
+    let info = wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+    assert_eq!(info.attrs.category, Category::Audio);
+    assert_eq!(info.attrs.mime.as_deref(), Some("audio/mpeg"));
+    assert_eq!(source.opened().len(), 1);
+}
+
+#[tokio::test]
+async fn a_seek_is_served_before_the_rest() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(20 * MB);
+    let source = Fake::new(bytes.clone());
+    // Every stream hangs after two megabytes, so the end can come only by a jump.
+    source.allow(2 * MB);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    wait_until(&store, info.id, |i| i.loaded >= MB as u64 / 2).await;
+    let at = 15 * MB;
+    let reader = store.read(info.id, at as u64..).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), read_some(reader, MB)).await;
+    let got = got
+        .expect("the download did not jump to the reader")
+        .unwrap();
+    assert!(got[..] == bytes[at..at + got.len()]);
+    assert!(store.get(info.id).await.unwrap().loaded < 5 * MB as u64);
+    source.allow(usize::MAX);
+    wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+    assert!(
+        read_all(store.read(info.id, ..).await.unwrap())
+            .await
+            .unwrap()
+            == bytes
+    );
+}
+
+#[tokio::test]
+async fn many_readers_share_one_download() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(2 * MB);
+    let source = Fake::new(bytes.clone());
+    source.allow(0);
+    let store = open_with(&dir, &source).await;
+    let first = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let second = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    assert_eq!(first.id, second.id);
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        readers.push(tokio::spawn(read_all(
+            store.read(first.id, ..).await.unwrap(),
+        )));
+    }
+    source.allow(usize::MAX);
+    for reader in readers {
+        assert!(reader.await.unwrap().unwrap() == bytes);
+    }
+    assert_eq!(source.opened().len(), 1);
+    assert_eq!(store.list(&ListQuery::default()).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_broken_connection_goes_on_where_it_stopped() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(2 * MB);
+    let refuse = Fault::Refuse(SourceError::Transient("busy".into()));
+    let source = Fake::new(bytes.clone())
+        .fault(Fault::CloseAfter(700_000))
+        .fault(refuse.clone())
+        .fault(Fault::CloseAfter(100_000))
+        .fault(refuse);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    assert!(
+        read_all(store.read(info.id, ..).await.unwrap())
+            .await
+            .unwrap()
+            == bytes
+    );
+    let starts: Vec<u64> = source.opened().iter().map(|r| r.unwrap().start).collect();
+    assert_eq!(starts, [0, 700_000, 700_000, 800_000, 800_000]);
+}
+
+#[tokio::test]
+async fn a_failed_download_tells_why_and_can_be_resumed() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(MB);
+    let source = Fake::new(bytes.clone())
+        .fault(Fault::CloseAfter(300_000))
+        .fault(Fault::Refuse(SourceError::Permanent("no access".into())));
+    let store = open_with(&dir, &source).await;
+    let mut events = store.events();
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let failed = wait_until(&store, info.id, |i| i.state == FileState::Failed).await;
+    assert_eq!(failed.last_error.as_deref(), Some("no access"));
+    assert_eq!(failed.loaded, 300_000);
+    let expected = Event::Failed {
+        id: info.id,
+        error: "no access".into(),
+    };
+    while events.recv().await.unwrap() != expected {}
+    store.close().await;
+
+    let store = open_with(&dir, &source).await;
+    assert_eq!(store.get(info.id).await.unwrap().state, FileState::Failed);
+    store.resume(info.id).await.unwrap();
+    let info = wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+    assert_eq!(info.last_error, None);
+    assert_eq!(source.opened().last().unwrap().unwrap().start, 300_000);
+    assert!(
+        read_all(store.read(info.id, ..).await.unwrap())
+            .await
+            .unwrap()
+            == bytes
+    );
+}
+
+#[tokio::test]
+async fn readers_of_a_failing_download_get_the_error() {
+    let dir = TempDir::new().unwrap();
+    let busy = || Fault::Refuse(SourceError::Transient("busy".into()));
+    let source = Fake::new(content(MB))
+        .fault(busy())
+        .fault(busy())
+        .fault(busy());
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let read = read_all(store.read(info.id, ..).await.unwrap()).await;
+    assert!(matches!(read, Err(Error::Download(why)) if why == "busy"));
+}
+
+#[tokio::test]
+async fn changed_content_is_never_mixed_with_the_old() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(3 * MB));
+    source.allow(MB);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
+    let reader = store.read(info.id, ..).await.unwrap();
+    store.pause(info.id).await.unwrap();
+    let new: Vec<u8> = content(2 * MB).iter().map(|b| !b).collect();
+    source.change(new.clone(), "2");
+    source.allow(usize::MAX);
+    store.resume(info.id).await.unwrap();
+    let info = wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+    assert_eq!(
+        (info.size, info.version.as_deref()),
+        (Some(2 * MB as u64), Some("2"))
+    );
+    assert!(matches!(read_all(reader).await, Err(Error::SourceChanged)));
+    assert!(
+        read_all(store.read(info.id, ..).await.unwrap())
+            .await
+            .unwrap()
+            == new
+    );
+}
+
+#[tokio::test]
+async fn a_source_without_ranges_or_size_is_read_from_the_start() {
+    for size in [None, Some(2 * MB as u64)] {
+        let dir = TempDir::new().unwrap();
+        let bytes = content(2 * MB);
+        let source = Fake::new(bytes.clone())
+            .describe(|info| {
+                info.ranges = false;
+                info.size = size;
+            })
+            .fault(Fault::Refuse(SourceError::Transient("busy".into())));
+        let store = open_with(&dir, &source).await;
+        let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+        let end = store.read(info.id, 1_500_000..).await.unwrap();
+        assert!(read_all(end).await.unwrap() == bytes[1_500_000..]);
+        let info = wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+        assert_eq!(info.size, Some(2 * MB as u64));
+        assert_eq!(source.opened(), [None, None]);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_file_downloads() {
+    let dir = TempDir::new().unwrap();
+    let store = open_with(&dir, &Fake::new(Vec::new())).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    assert!(
+        read_all(store.read(info.id, ..).await.unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+}
+
+#[tokio::test]
+async fn a_paused_download_keeps_its_bytes_over_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(2 * MB);
+    let source = Fake::new(bytes.clone());
+    source.allow(MB);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
+    store.pause(info.id).await.unwrap();
+    store.close().await;
+    source.allow(usize::MAX);
+
+    let store = open_with(&dir, &source).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let paused = store.get(info.id).await.unwrap();
+    assert_eq!(
+        (paused.state, paused.loaded),
+        (FileState::Partial, MB as u64)
+    );
+    store.close().await;
+
+    let resuming = builder(dir.path()).await.source("fake", source.clone());
+    let store = resuming.auto_resume(true).build().await.unwrap();
+    wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
+    assert_eq!(source.opened().last().unwrap().unwrap().start, MB as u64);
+    assert!(
+        read_all(store.read(info.id, ..).await.unwrap())
+            .await
+            .unwrap()
+            == bytes
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_download_stops_it_and_its_readers() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(3 * MB));
+    source.allow(MB);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let reader = tokio::spawn(read_all(store.read(info.id, ..).await.unwrap()));
+    wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
+    store.remove(info.id).await.unwrap();
+    source.allow(usize::MAX);
+    assert!(matches!(reader.await.unwrap(), Err(Error::Removed)));
+    // The same origin starts from nothing, as a new file.
+    let again = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    assert_ne!(again.id, info.id);
+    wait_until(&store, again.id, |i| i.state == FileState::Complete).await;
+    store.close().await;
+    assert!(!info.path.exists());
+}
+
+#[tokio::test]
+async fn a_reader_does_not_wait_for_a_free_slot() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(MB));
+    source.allow(MB / 2);
+    let config = media_manager::DownloadConfig {
+        parallel: 1,
+        ..Default::default()
+    };
+    let builder = builder(dir.path()).await.source("fake", source.clone());
+    let store = builder.downloads(config).build().await.unwrap();
+    let attrs = |namespace: &str| FileAttrs {
+        namespace: namespace.into(),
+        ..Default::default()
+    };
+    let first = store.fetch(origin(), attrs("1")).await.unwrap();
+    wait_until(&store, first.id, |i| i.loaded > 0).await;
+    let second = store.fetch(origin(), attrs("2")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(store.get(second.id).await.unwrap().loaded, 0);
+    let reader = store.read(second.id, ..).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), read_some(reader, 1000)).await;
+    got.expect("the reader waited for the slot").unwrap();
+}
+
+#[tokio::test]
+async fn a_seek_does_not_wait_for_a_slow_connection() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(20 * MB);
+    let source = Fake::new(bytes.clone());
+    source.allow(200_000);
+    let store = open_with(&dir, &source).await;
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    wait_until(&store, info.id, |i| i.loaded > 150_000).await;
+    // The first stream hangs now, far before a megabyte has come.
+    let at = 15 * MB;
+    let reader = store.read(info.id, at as u64..).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), read_some(reader, 1000)).await;
+    let got = got
+        .expect("the download did not leave the slow stream")
+        .unwrap();
+    assert!(got[..] == bytes[at..at + got.len()]);
+}
+
+#[tokio::test]
+async fn two_readers_far_apart_both_get_ahead() {
+    let dir = TempDir::new().unwrap();
+    let bytes = content(20 * MB);
+    let source = Fake::new(bytes.clone());
+    let store = open_with(&dir, &source).await;
+    source.allow(0);
+    let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+    let near = tokio::spawn(read_some(store.read(info.id, ..).await.unwrap(), 4 * MB));
+    let far = 12 * MB;
+    let far_reader = store.read(info.id, far as u64..).await.unwrap();
+    let far_read = tokio::spawn(read_some(far_reader, 4 * MB));
+    source.allow(usize::MAX);
+    assert!(near.await.unwrap().unwrap()[..4 * MB] == bytes[..4 * MB]);
+    assert!(far_read.await.unwrap().unwrap()[..4 * MB] == bytes[far..far + 4 * MB]);
+    // Jumping back and forth for every piece would open hundreds of streams.
+    assert!(
+        source.opened().len() < 40,
+        "{} streams",
+        source.opened().len()
+    );
+}

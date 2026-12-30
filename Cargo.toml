@@ -1,18 +1,65 @@
 [package]
 name = "media-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Embeddable file store: keeps files, fetches them from sources and serves them while they load"
+
+[features]
+default = []
+# The engine: disk, index, readers, writers, downloads and cleanup. Needs one of the databases below.
+store = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:fs4",
+    "dep:futures-util",
+    "dep:sea-orm",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
+sqlite = ["store", "sea-orm/sqlx-sqlite"]
+postgres = ["store", "sea-orm/sqlx-postgres"]
+mysql = ["store", "sea-orm/sqlx-mysql"]
+# Downloads by URL.
+source-http = ["store", "dep:reqwest"]
+# Range/HEAD handler and temporary signed links.
+http = ["store", "dep:base64", "dep:hmac", "dep:http", "dep:http-body", "dep:sha2"]
 
 [dependencies]
-notifiapp-protocol = { path = "../notifiapp-protocol" }
-tokio = { version = "1.52.3", features = ["full", "test-util"] }
-sea-orm = { version = "2.0.1", features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-mysql", "sqlx-postgres", "macros", "with-chrono", "with-uuid", "with-json"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
-uuid = { version = "1.23.4", features = ["serde", "v4"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-chrono = "0.4.45"
-once_cell = "1.21.4"
-anyhow = "1.0.103"
-thiserror = "2.0.18"
-uniffi = { version = "0.32.0", features = ["tokio"] }
+uuid = { version = "1.23.4", features = ["serde", "v4"] }
+
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+fs4 = { version = "0.13", optional = true }
+futures-util = { version = "0.3", optional = true }
+hmac = { version = "0.12", optional = true }
+http = { version = "1", optional = true }
+http-body = { version = "1", optional = true }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"], optional = true }
+sea-orm = { version = "2.0.1", default-features = false, features = ["macros", "runtime-tokio-rustls", "with-uuid"], optional = true }
+sha2 = { version = "0.10", optional = true }
+thiserror = { version = "2.0.18", optional = true }
+tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
+tracing = { version = "0.1", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1.23.4", features = ["js"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1"
+futures-util = "0.3"
+sea-orm = { version = "2.0.1", default-features = false }
+serde_json = "1.0.150"
+tempfile = "3"
+tokio = { version = "1.52.3", features = ["full", "test-util"] }
+
+[[test]]
+name = "it"
+required-features = ["sqlite", "source-http"]

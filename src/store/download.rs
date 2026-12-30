@@ -1,0 +1,342 @@
+//! Fetches a file from its source: one download per file, whatever the number of readers.
+//! Positions readers wait for are fetched first.
+
+use super::Inner;
+use super::index::Content;
+use super::live::{Live, Role, WriteClaim};
+use super::sink::Sink;
+use crate::error::Error;
+use crate::ranges::ByteRange;
+use crate::source::{ByteStream, Source, SourceError, SourceInfo};
+use crate::types::{Category, FileId, FileInfo, FileState};
+use futures_util::StreamExt;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// How far ahead of the download a reader may wait without a jump, and the least that is fetched
+/// for one reader before the download leaves it for another.
+const NEAR: u64 = 1024 * 1024;
+/// How many times in a row the content may change under a download before it gives up.
+const MAX_RESTARTS: u32 = 3;
+
+#[derive(Clone, Debug)]
+pub struct DownloadConfig {
+    /// Downloads at once. One a reader waits for does not count.
+    pub parallel: usize,
+    /// Tries in a row without a single new byte before the download fails.
+    pub attempts: u32,
+    /// Pause after the first failure; it doubles with every next one.
+    pub first_pause: Duration,
+    pub longest_pause: Duration,
+}
+
+impl Default for DownloadConfig {
+    fn default() -> Self {
+        Self {
+            parallel: 4,
+            attempts: 6,
+            first_pause: Duration::from_millis(500),
+            longest_pause: Duration::from_secs(30),
+        }
+    }
+}
+
+enum Stop {
+    /// Paused, deleted, or the store is closing.
+    Cancelled,
+    Source(SourceError),
+    Store(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Removed => Self::Cancelled,
+            error => Self::Store(error),
+        }
+    }
+}
+
+impl From<SourceError> for Stop {
+    fn from(error: SourceError) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl Inner {
+    /// Start the download of an unfinished file unless one runs already.
+    pub(super) fn ensure_download(
+        self: &Arc<Self>,
+        info: &FileInfo,
+        live: &Arc<Live>,
+    ) -> Result<(), Error> {
+        if !matches!(info.state, FileState::Partial | FileState::Failed) {
+            return Ok(());
+        }
+        let origin = info.origin.as_ref().ok_or(Error::NoOrigin)?;
+        let source = self
+            .sources
+            .get(&origin.source)
+            .ok_or_else(|| Error::UnknownSource(origin.source.clone()))?;
+        let Some(claim) = live.claim(Role::Download, &self.stop) else {
+            return Ok(());
+        };
+        let download = Download {
+            inner: Arc::clone(self),
+            source: Arc::clone(source),
+            key: origin.key.clone(),
+            mime: info.attrs.mime.clone(),
+            category: info.attrs.category.clone(),
+        };
+        self.spawn(download.run(claim));
+        Ok(())
+    }
+
+    pub(super) async fn pause(self: &Arc<Self>, id: FileId) -> Result<(), Error> {
+        let (_, live) = self.open_live(id).await?;
+        let active = live.progress.borrow().active.clone();
+        match active {
+            None => return Ok(()),
+            Some(active) if active.role == Role::Application => return Err(Error::Busy(id)),
+            Some(active) => active.cancel.cancel(),
+        }
+        let mut progress = live.progress.subscribe();
+        let stopped = progress.wait_for(|p| p.active.is_none()).await;
+        stopped.map(drop).map_err(|_| Error::Closed)
+    }
+}
+
+struct Download {
+    inner: Arc<Inner>,
+    source: Arc<dyn Source>,
+    key: String,
+    mime: Option<String>,
+    category: Category,
+}
+
+impl Download {
+    async fn run(self, claim: WriteClaim) {
+        let id = claim.live.id;
+        let cancel = claim.cancel.clone();
+        let inner = Arc::clone(&self.inner);
+        let _slot = tokio::select! {
+            _ = cancel.cancelled() => return,
+            slot = inner.slots.acquire() => slot.ok(),
+            () = claim.live.wait_for_demand() => None,
+        };
+        let done = match Sink::open(Arc::clone(&inner), claim).await {
+            Ok(sink) => {
+                let mut transfer = Transfer {
+                    download: self,
+                    sink,
+                    cancel,
+                };
+                let end = transfer.run().await;
+                transfer.settle(end).await
+            }
+            Err(error) => Err(error),
+        };
+        match done {
+            Ok(()) | Err(Error::Removed) => {}
+            Err(error) => tracing::error!(%id, %error, "cannot save the state of a download"),
+        }
+    }
+}
+
+struct Transfer {
+    download: Download,
+    sink: Sink,
+    cancel: CancellationToken,
+}
+
+impl Transfer {
+    /// Record how the download ended.
+    async fn settle(&mut self, end: Result<(), Stop>) -> Result<(), Error> {
+        match end {
+            Ok(()) => Ok(()),
+            Err(Stop::Cancelled) => self.sink.save().await,
+            Err(Stop::Source(error)) => self.sink.fail(&error.to_string()).await,
+            Err(Stop::Store(error)) => self.sink.fail(&error.to_string()).await,
+        }
+    }
+
+    async fn run(&mut self) -> Result<(), Stop> {
+        let config = self.download.inner.downloads.clone();
+        let mut failures = 0;
+        let mut restarts = 0;
+        loop {
+            let before = self.loaded();
+            match self.attempt().await {
+                Err(Stop::Source(SourceError::Changed)) if restarts < MAX_RESTARTS => {
+                    restarts += 1;
+                    self.sink.reset().await?;
+                }
+                Err(Stop::Source(SourceError::Transient(error))) => {
+                    failures = if self.loaded() > before {
+                        1
+                    } else {
+                        failures + 1
+                    };
+                    if failures >= config.attempts {
+                        return Err(SourceError::Transient(error).into());
+                    }
+                    let id = self.sink.claim.live.id;
+                    tracing::debug!(%id, %error, failures, "download will be tried again");
+                    let pause = config.first_pause * 2u32.saturating_pow(failures - 1);
+                    let pause = tokio::time::sleep(pause.min(config.longest_pause));
+                    self.or_cancel(pause).await?;
+                }
+                end => return end,
+            }
+        }
+    }
+
+    async fn attempt(&mut self) -> Result<(), Stop> {
+        let probe = self.download.source.probe(&self.download.key);
+        let content = self.or_cancel(probe).await??;
+        self.adopt(&content).await?;
+        match content.size {
+            Some(size) if content.ranges => self.fetch_ranges(size).await?,
+            size => self.fetch_whole(size).await?,
+        }
+        self.sink.complete(false).await?;
+        Ok(())
+    }
+
+    fn loaded(&self) -> u64 {
+        self.sink.claim.live.progress.borrow().ranges.total()
+    }
+
+    async fn or_cancel<T>(&self, work: impl Future<Output = T>) -> Result<T, Stop> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Stop::Cancelled),
+            done = work => Ok(done),
+        }
+    }
+
+    /// Take over what the source says, provided the bytes on the disk are of the same content.
+    async fn adopt(&mut self, content: &SourceInfo) -> Result<(), Stop> {
+        let live = Arc::clone(&self.sink.claim.live);
+        {
+            let progress = live.progress.borrow();
+            let same = progress.version == content.version
+                && progress.size == content.size
+                && (content.version.is_some() || content.size.is_some());
+            if !same && progress.ranges.total() > 0 {
+                return Err(SourceError::Changed.into());
+            }
+        }
+        if self.download.mime.is_none() {
+            self.download.mime.clone_from(&content.mime);
+        }
+        if self.download.category == Category::Other
+            && let Some(mime) = &self.download.mime
+        {
+            self.download.category = Category::from_mime(mime);
+        }
+        let known = Content {
+            size: content.size,
+            version: content.version.as_deref(),
+            mime: self.download.mime.as_deref(),
+            category: &self.download.category,
+        };
+        self.download
+            .inner
+            .index
+            .save_content(live.id, &known)
+            .await?;
+        live.progress.send_modify(|progress| {
+            progress.size = content.size;
+            progress.version.clone_from(&content.version);
+        });
+        Ok(())
+    }
+
+    async fn fetch_ranges(&mut self, size: u64) -> Result<(), Stop> {
+        let mut cursor = 0;
+        loop {
+            let live = &self.sink.claim.live;
+            if let Some(wanted) = live.wanted().filter(|&offset| offset < size) {
+                cursor = wanted;
+            }
+            let gap = {
+                let progress = live.progress.borrow();
+                let ahead = progress.ranges.next_gap(cursor, size);
+                ahead.or_else(|| progress.ranges.next_gap(0, size))
+            };
+            let Some(gap) = gap else { return Ok(()) };
+            cursor = self.fetch_gap(gap).await?;
+        }
+    }
+
+    /// Fetch a missing range, or its beginning when a reader starts to wait elsewhere. Returns
+    /// where it stopped.
+    async fn fetch_gap(&mut self, gap: ByteRange) -> Result<u64, Stop> {
+        let mut stream = self.open(Some(gap)).await?;
+        let mut offset = gap.start;
+        while offset < gap.end {
+            let next = async {
+                tokio::select! {
+                    biased;
+                    () = self.sink.claim.live.new_demand() => None,
+                    chunk = stream.next() => Some(chunk),
+                }
+            };
+            if let Some(chunk) = self.or_cancel(next).await? {
+                let mut chunk = chunk.ok_or_else(closed_early)??;
+                chunk.truncate(usize::try_from(gap.end - offset).unwrap_or(usize::MAX));
+                self.sink.write_at(offset, &chunk).await?;
+                offset += chunk.len() as u64;
+            }
+            if self.should_jump(offset, offset - gap.start) {
+                break;
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Whether to leave this stream for a reader who waits elsewhere. A stream that has a reader of
+    /// its own first sends its share, or two readers would tear the download apart.
+    fn should_jump(&self, offset: u64, fetched: u64) -> bool {
+        let live = &self.sink.claim.live;
+        let wanted_elsewhere = live
+            .wanted()
+            .is_some_and(|wanted| !(offset..offset + NEAR).contains(&wanted));
+        let around = ByteRange::new(offset.saturating_sub(NEAR), offset + NEAR);
+        wanted_elsewhere && (fetched >= NEAR || !live.has_reader_in(around))
+    }
+
+    /// Fetch from the first byte to the last: the source cannot start in the middle, or does not
+    /// know the size.
+    async fn fetch_whole(&mut self, size: Option<u64>) -> Result<(), Stop> {
+        let mut stream = self.open(None).await?;
+        let mut offset = 0;
+        while let Some(chunk) = self.or_cancel(stream.next()).await? {
+            let chunk = chunk?;
+            if size.is_some_and(|size| offset + chunk.len() as u64 > size) {
+                return Err(SourceError::Changed.into());
+            }
+            self.sink.write_at(offset, &chunk).await?;
+            offset += chunk.len() as u64;
+        }
+        if size.is_some_and(|size| offset < size) {
+            return Err(closed_early());
+        }
+        Ok(())
+    }
+
+    async fn open(&self, range: Option<ByteRange>) -> Result<ByteStream, Stop> {
+        let version = self.sink.claim.live.progress.borrow().version.clone();
+        let open = self
+            .download
+            .source
+            .open(&self.download.key, range, version.as_deref());
+        Ok(self.or_cancel(open).await??)
+    }
+}
+
+fn closed_early() -> Stop {
+    SourceError::Transient("the source closed the connection too early".to_owned()).into()
+}

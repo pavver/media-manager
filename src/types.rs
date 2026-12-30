@@ -1,162 +1,181 @@
+//! Plain types that describe a file. They build for every target, wasm included.
+
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+use uuid::Uuid;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum MediaCategory {
-    Image,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FileId(pub(crate) Uuid);
+
+impl FileId {
+    #[cfg(feature = "store")]
+    pub(crate) fn random() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl fmt::Display for FileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for FileId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Category {
+    Audio,
     Video,
-    Music,
-    Voice,
-    VideoNote,
-    Sticker,
-    VideoSticker,
+    Image,
     Document,
+    /// Not known yet: a download refines it from the MIME type of its source.
+    #[default]
     Other,
+    Custom(String),
 }
 
-impl MediaCategory {
-    pub fn to_u8(&self) -> u8 {
-        match self {
-            Self::Image => 1,
-            Self::Video => 2,
-            Self::Music => 3,
-            Self::Voice => 4,
-            Self::VideoNote => 5,
-            Self::Sticker => 6,
-            Self::VideoSticker => 7,
-            Self::Document => 8,
-            Self::Other => 9,
-        }
-    }
-
-    pub fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Image,
-            2 => Self::Video,
-            3 => Self::Music,
-            4 => Self::Voice,
-            5 => Self::VideoNote,
-            6 => Self::Sticker,
-            7 => Self::VideoSticker,
-            8 => Self::Document,
+impl Category {
+    pub fn from_mime(mime: &str) -> Self {
+        let mime = mime.to_ascii_lowercase();
+        let full = mime.split(';').next().unwrap_or_default().trim();
+        let (kind, sub) = full.split_once('/').unwrap_or((full, ""));
+        match kind {
+            "audio" => Self::Audio,
+            "video" => Self::Video,
+            "image" => Self::Image,
+            "text" => Self::Document,
+            "application" if is_document(sub) => Self::Document,
             _ => Self::Other,
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum MediaSourceType {
-    Chat,
-    Channel,
-    Group,
-    Camera,
-    System,
-    Other,
+fn is_document(subtype: &str) -> bool {
+    matches!(subtype, "pdf" | "epub+zip" | "rtf" | "msword")
+        || subtype.starts_with("vnd.openxmlformats-officedocument")
+        || subtype.starts_with("vnd.oasis.opendocument")
 }
 
-impl MediaSourceType {
-    pub fn to_u8(&self) -> u8 {
-        match self {
-            Self::Chat => 1,
-            Self::Channel => 2,
-            Self::Group => 3,
-            Self::Camera => 4,
-            Self::System => 5,
-            Self::Other => 6,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileState {
+    /// Some bytes are missing: a download or an upload that has not ended.
+    Partial,
+    /// A live recording is being written.
+    Recording,
+    Complete,
+    /// The download gave up; `FileInfo::last_error` says why. Reading or resuming tries again.
+    Failed,
+    /// The file is gone from the disk and there is no origin to fetch it from.
+    Missing,
+}
+
+/// Where the bytes can be fetched from: a registered source and the key inside it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Origin {
+    pub source: String,
+    pub key: String,
+}
+
+impl Origin {
+    pub fn new(source: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            key: key.into(),
         }
     }
+}
 
-    pub fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Chat,
-            2 => Self::Channel,
-            3 => Self::Group,
-            4 => Self::Camera,
-            5 => Self::System,
-            _ => Self::Other,
+/// The store erases a managed file; it only forgets an external one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ownership {
+    Managed,
+    External,
+}
+
+/// Whether the file can be obtained again once it is deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyKind {
+    Replaceable,
+    Sole,
+}
+
+/// What the application says about a file when it adds it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileAttrs {
+    /// Section of the application the file belongs to.
+    pub namespace: String,
+    /// Any id of the application.
+    pub owner: Option<String>,
+    /// The file this one is derived from (a cover, a thumbnail); it is deleted with its parent.
+    pub parent: Option<FileId>,
+    /// Name to offer when the file is saved.
+    pub name: Option<String>,
+    pub category: Category,
+    pub mime: Option<String>,
+    pub tags: Vec<String>,
+    pub meta: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub id: FileId,
+    #[serde(flatten)]
+    pub attrs: FileAttrs,
+    pub origin: Option<Origin>,
+    /// Version of the content as the source names it (an ETag).
+    pub version: Option<String>,
+    pub ownership: Ownership,
+    /// Absolute path on the disk of the store.
+    pub path: PathBuf,
+    /// The file cannot be deleted, by rules or by hand, until this is cleared.
+    pub locked: bool,
+    /// The only copy: it cannot be obtained again.
+    pub sole_copy: bool,
+    /// `None` until the size is known.
+    pub size: Option<u64>,
+    /// Bytes on the disk.
+    pub loaded: u64,
+    pub state: FileState,
+    pub last_error: Option<String>,
+    /// The recording was cut short by a crash or a dropped writer.
+    pub interrupted: bool,
+    /// Milliseconds since the Unix epoch, as every time here.
+    pub created_at: i64,
+    pub accessed_at: i64,
+    /// When the application said the file was listened to or watched to the end.
+    pub consumed_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_comes_from_mime() {
+        for (mime, category) in [
+            ("audio/mpeg", Category::Audio),
+            ("Video/MP4; codecs=avc1", Category::Video),
+            ("image/png", Category::Image),
+            ("text/plain", Category::Document),
+            ("application/pdf", Category::Document),
+            (
+                "application/vnd.oasis.opendocument.text",
+                Category::Document,
+            ),
+            ("application/octet-stream", Category::Other),
+            ("", Category::Other),
+        ] {
+            assert_eq!(Category::from_mime(mime), category, "{mime}");
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub enum DownloadCommand {
-    Stop,
-    SeekPriority(u64),
-}
-
-#[derive(Clone, Debug)]
-pub enum DownloadEvent {
-    Progress {
-        file_id: String,
-        loaded_bytes: u64,
-        total_bytes: u64,
-        bytes_per_second: u64,
-    },
-    Completed {
-        file_id: String,
-        file_path: String,
-    },
-    Failed {
-        file_id: String,
-        error: String,
-    },
-}
-
-pub trait MediaDownloadCallback: Send + Sync + 'static {
-    fn on_download_event(&self, event: DownloadEvent);
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct MediaCacheEntry {
-    pub file_id: String,
-    pub url: Option<String>,
-    pub file_path: String,
-    pub total_size: u64,
-    pub category: MediaCategory,
-    pub source_type: MediaSourceType,
-    pub source_id: Option<String>,
-    pub created_at: u64,
-    pub last_accessed_at: u64,
-    pub keep_forever: bool,
-    pub is_fully_loaded: bool,
-    pub is_recording: bool,
-    pub meta_json: Option<String>,
-    pub loaded_ranges: Vec<(u64, u64)>,
-}
-
-pub fn merge_ranges(ranges: &mut Vec<(u64, u64)>, new_range: (u64, u64)) {
-    ranges.push(new_range);
-    ranges.sort_by_key(|r| r.0);
-    let mut merged = Vec::new();
-    if ranges.is_empty() {
-        return;
-    }
-    let mut current = ranges[0];
-    for &next in ranges.iter().skip(1) {
-        if next.0 <= current.1 {
-            current.1 = std::cmp::max(current.1, next.1);
-        } else {
-            merged.push(current);
-            current = next;
-        }
-    }
-    merged.push(current);
-    *ranges = merged;
-}
-
-pub fn is_byte_loaded(ranges: &[(u64, u64)], offset: u64) -> bool {
-    for &(start, end) in ranges {
-        if offset >= start && offset < end {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn get_available_bytes_from(ranges: &[(u64, u64)], offset: u64) -> u64 {
-    for &(start, end) in ranges {
-        if offset >= start && offset < end {
-            return end - offset;
-        }
-    }
-    0
 }

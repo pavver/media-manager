@@ -1,0 +1,13 @@
+# tests/it
+
+Integration tests through the public API, in one binary. `support.rs` has the fake source.
+
+- `cleanup.rs` - rules at work on a real store
+- `crash.rs` - kills a busy process and checks the store it leaves
+- `databases.rs` - PostgreSQL and MySQL, when their URLs are set
+- `download.rs` - reading while loading, seeking, failures, changed content
+- `files.rs` - adding, reading, locking, deleting, listing
+- `http_source.rs` - downloads by URL against local servers
+- `main.rs` - module tree
+- `recovery.rs` - each state a crash can leave, made by hand
+- `support.rs` - temporary stores and a source that misbehaves on request
