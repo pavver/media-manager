@@ -68,6 +68,10 @@ impl HttpSource {
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
             .default_headers(header_map(&config.default_headers)?);
+        #[cfg(feature = "tls-webpki-roots")]
+        {
+            builder = builder.tls_backend_preconfigured(tls_config());
+        }
         if let Some(name) = config.user_agent {
             builder = builder.user_agent(name);
         }
@@ -185,6 +189,19 @@ impl Source for HttpSource {
         }
         Ok(limited(response, start, self.max_size))
     }
+}
+
+/// TLS that trusts only the roots built into the binary. The usual one of reqwest asks the system,
+/// which on Android works only after a call from Java.
+#[cfg(feature = "tls-webpki-roots")]
+fn tls_config() -> rustls::ClientConfig {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let roots = webpki_roots::TLS_SERVER_ROOTS.iter().cloned();
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions of rustls")
+        .with_root_certificates(roots.collect::<rustls::RootCertStore>())
+        .with_no_client_auth()
 }
 
 /// The body from `start` on, cut off with an error once the file is over the limit.
