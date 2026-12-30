@@ -121,11 +121,13 @@ impl Sink {
     fn report_now(&mut self) {
         self.unreported = false;
         let progress = self.claim.live.progress.borrow();
-        self.inner.emit(Event::Progress {
+        let told = Event::Progress {
             id: self.claim.live.id,
             loaded: progress.ranges.total(),
             size: progress.size,
-        });
+        };
+        drop(progress);
+        self.inner.emit_of(&self.claim.live, told);
     }
 
     /// Make everything written so far survive a crash.
@@ -191,7 +193,8 @@ impl Sink {
             interrupted,
         };
         let id = self.claim.live.id;
-        self.inner.index.save_progress(id, &saved).await?;
+        let saved = self.inner.index.save_progress(id, &saved).await;
+        self.inner.unless_leaving(&self.claim.live, saved).await?;
         self.unsaved = 0;
         self.claim.live.progress.send_modify(|progress| {
             progress.ranges = ranges;
@@ -199,7 +202,8 @@ impl Sink {
             progress.state = FileState::Complete;
         });
         self.unreported = false;
-        self.inner.emit(Event::Completed { id });
+        self.inner
+            .emit_of(&self.claim.live, Event::Completed { id });
         self.inner.cleanup_wanted.notify_one();
         Ok(())
     }
@@ -239,6 +243,7 @@ impl Inner {
             last_error: error,
             interrupted: false,
         };
-        self.index.save_progress(live.id, &saved).await
+        let saved = self.index.save_progress(live.id, &saved).await;
+        self.unless_leaving(live, saved).await
     }
 }

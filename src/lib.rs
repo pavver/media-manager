@@ -25,8 +25,8 @@ pub use ranges::{ByteRange, RangeSet};
 pub use store::connect_sqlite;
 #[cfg(feature = "store")]
 pub use store::{
-    CleanupReport, DownloadConfig, Event, ListQuery, Reader, RecoveryReport, Store, StoreBuilder,
-    Writer,
+    CleanupReport, DownloadConfig, Event, ListQuery, Reader, RecoveryReport, RemoveReport, Stats,
+    Store, StoreBuilder, Usage, Writer,
 };
 pub use types::{
     Category, CopyKind, Disposition, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership,

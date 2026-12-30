@@ -94,7 +94,7 @@ impl Inner {
                 continue;
             };
             match self.remove(deletion.id, RemoveBy::Rule(rule.clone())).await {
-                Ok(()) => report.deleted.push(deletion),
+                Ok(_) => report.deleted.push(deletion),
                 // The file was opened, changed or deleted since the plan was made.
                 Err(Error::Busy(_) | Error::Locked(_) | Error::NotFound) => {}
                 Err(error) => return Err(error),

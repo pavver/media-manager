@@ -14,8 +14,8 @@ use tokio::sync::watch;
 
 const CHUNK: u64 = 128 * 1024;
 
-/// An open file. While it exists, cleanup does not touch the file; deleted by hand, the file can
-/// still be read to its end as far as it was loaded.
+/// An open file. While it exists, cleanup does not touch the file; deleted by hand, the file
+/// can still be read to its end, and a download goes on for it.
 pub struct Reader {
     inner: Arc<Inner>,
     live: Arc<Live>,
@@ -238,6 +238,12 @@ impl Drop for Reader {
         }
         let inner = Arc::clone(&self.inner);
         let id = self.live.id;
+        self.file = None;
+        if self.presence.leave() {
+            let live = Arc::clone(&self.live);
+            self.inner.spawn(async move { inner.let_go(&live).await });
+            return;
+        }
         self.inner.spawn(async move {
             inner.touch(id, now_ms()).await;
             inner.cleanup_wanted.notify_one();

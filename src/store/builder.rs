@@ -98,6 +98,7 @@ impl StoreBuilder {
             events: broadcast::Sender::new(EVENTS_KEPT),
             policy: Mutex::default(),
             criteria: self.criteria,
+            leaving: Mutex::default(),
             unmet: Mutex::default(),
             cleanup_wanted: Notify::new(),
             stop,

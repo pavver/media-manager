@@ -124,7 +124,7 @@ async fn abandon(mut sink: Sink) -> Result<(), Error> {
             let id = sink.claim.live.id;
             match sink.inner.remove(id, RemoveBy::NothingWritten).await {
                 Err(Error::Locked(_)) => sink.complete(true).await,
-                done => done,
+                done => done.map(drop),
             }
         }
         _ => sink.save().await,

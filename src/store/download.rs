@@ -131,10 +131,9 @@ impl Inner {
             progress.state = FileState::Failed;
             progress.error = Some(error.to_owned());
         });
-        self.emit(Event::Failed {
-            id: live.id,
-            error: error.to_owned(),
-        });
+        let id = live.id;
+        let error = error.to_owned();
+        self.emit_of(live, Event::Failed { id, error });
         saved
     }
 }
@@ -298,16 +297,14 @@ impl Transfer {
             mime: self.download.mime.as_deref(),
             category: &self.download.category,
         };
-        self.download
-            .inner
-            .index
-            .save_content(live.id, &known)
-            .await?;
+        let inner = &self.download.inner;
+        let saved = inner.index.save_content(live.id, &known).await;
+        inner.unless_leaving(&live, saved).await?;
         live.progress.send_modify(|progress| {
             progress.size = content.size;
             progress.version.clone_from(&content.version);
         });
-        self.download.inner.emit(Event::Changed { id: live.id });
+        inner.emit_of(&live, Event::Changed { id: live.id });
         Ok(())
     }
 

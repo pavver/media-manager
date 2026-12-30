@@ -1,5 +1,6 @@
 //! The engine: files on the disk, their index in a database, and the tasks that load and clean.
 
+mod batch;
 mod builder;
 mod catalog;
 mod cleaner;
@@ -15,6 +16,7 @@ mod remove;
 mod sink;
 mod writer;
 
+pub use batch::{RemoveReport, Stats, Usage};
 pub use builder::StoreBuilder;
 pub use cleaner::CleanupReport;
 pub use download::DownloadConfig;
@@ -24,7 +26,7 @@ pub use reader::Reader;
 pub use recover::RecoveryReport;
 pub use writer::Writer;
 
-use crate::cleanup::{Criteria, Plan, Policy};
+use crate::cleanup::{Criteria, Filter, Plan, Policy};
 use crate::error::Error;
 use crate::ranges::ByteRange;
 use crate::source::{Headers, Source};
@@ -58,6 +60,8 @@ struct Inner {
     index: Index,
     /// Files in use. Whatever decides if a file exists (opening, adding, deleting) holds this lock.
     live: AsyncMutex<HashMap<FileId, Weak<Live>>>,
+    /// Deleted files that are still being read: they are erased when the last reader closes.
+    leaving: Mutex<HashSet<FileId>>,
     sources: HashMap<String, Arc<dyn Source>>,
     downloads: DownloadConfig,
     slots: Semaphore,
@@ -276,12 +280,42 @@ impl Store {
         Ok(())
     }
 
-    /// Delete the file and everything derived from it. A download is stopped; readers finish with
-    /// what they can already read; a locked file and a running recording are refused.
+    /// Delete the file and everything derived from it. It is gone at once for everyone but the
+    /// readers that are open: they finish, a download goes on for them, and the disk is freed when
+    /// the last of them closes. Without readers a download is stopped. A locked file and a running
+    /// recording are refused.
     pub async fn remove(&self, id: FileId) -> Result<(), Error> {
         let inner = Arc::clone(&self.inner);
-        let remove = async move { inner.remove(id, RemoveBy::Application).await };
+        let remove = async move { inner.remove(id, RemoveBy::Application).await.map(drop) };
         self.inner.to_end(remove).await
+    }
+
+    /// Lock or unlock every file that matches. Returns how many were changed.
+    pub async fn set_locked_where(&self, filter: &Filter, locked: bool) -> Result<usize, Error> {
+        self.inner.set_locked_where(filter, locked).await
+    }
+
+    /// Mark every file that matches as listened to the end, or take that back. Returns how many
+    /// were changed; one that is marked already keeps its time.
+    pub async fn set_consumed_where(
+        &self,
+        filter: &Filter,
+        consumed: bool,
+    ) -> Result<usize, Error> {
+        self.inner.set_consumed_where(filter, consumed).await
+    }
+
+    /// [`Store::remove`] for every file that matches, with everything derived from them. Locked
+    /// files and running recordings stay, and the report names them.
+    pub async fn remove_where(&self, filter: Filter) -> Result<RemoveReport, Error> {
+        let inner = Arc::clone(&self.inner);
+        let remove = async move { inner.remove_where(&filter).await };
+        self.inner.to_end(remove).await
+    }
+
+    /// How many files match and how much of the disk they take, without a look at the disk.
+    pub async fn stats(&self, filter: &Filter) -> Result<Stats, Error> {
+        self.inner.stats(filter).await
     }
 
     pub fn set_cleanup(&self, policy: Policy) -> Result<(), Error> {

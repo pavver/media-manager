@@ -1,6 +1,7 @@
 //! The same life of a file on the other databases. Set the URL of an empty database to run them.
 
 use crate::support::*;
+use media_manager::cleanup::Filter;
 use media_manager::{CopyKind, Error, FileAttrs, FileState, ListQuery, Origin, Store};
 use tempfile::TempDir;
 
@@ -41,7 +42,10 @@ async fn live_through(variable: &str) {
     assert_eq!(*store.recovery(), Default::default());
     assert_eq!(store.list(&ListQuery::default()).await.unwrap().len(), 2);
     assert!(matches!(store.remove(info.id).await, Err(Error::Locked(_))));
-    store.set_locked(child.id, false).await.unwrap();
+    let derived = Filter::Parent(info.id);
+    assert_eq!(store.set_locked_where(&derived, false).await.unwrap(), 1);
+    assert_eq!(store.set_consumed_where(&derived, true).await.unwrap(), 1);
+    assert_eq!(store.stats(&derived).await.unwrap().total.bytes, 5);
     store.remove(info.id).await.unwrap();
     assert!(store.list(&ListQuery::default()).await.unwrap().is_empty());
 }

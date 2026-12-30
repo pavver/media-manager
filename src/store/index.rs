@@ -6,7 +6,6 @@ use crate::error::Error;
 use crate::ranges::RangeSet;
 use crate::source::Headers;
 use crate::types::{Category, CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
     DatabaseConnection, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Schema,
@@ -199,11 +198,37 @@ impl Index {
 
     /// Mark all of them in one transaction: from here on the deletion only goes forward.
     pub async fn begin_delete(&self, ids: &[FileId]) -> Result<(), Error> {
+        let row = file::ActiveModel {
+            deleting: Set(true),
+            ..Default::default()
+        };
+        self.update_all(ids, row).await
+    }
+
+    pub async fn set_all_locked(&self, ids: &[FileId], locked: bool) -> Result<(), Error> {
+        let row = file::ActiveModel {
+            locked: Set(locked),
+            ..Default::default()
+        };
+        self.update_all(ids, row).await
+    }
+
+    pub async fn set_all_consumed(&self, ids: &[FileId], at: Option<i64>) -> Result<(), Error> {
+        let row = file::ActiveModel {
+            consumed_at: Set(at),
+            ..Default::default()
+        };
+        self.update_all(ids, row).await
+    }
+
+    /// Change all of them or none. Those deleted meanwhile are left out.
+    async fn update_all(&self, ids: &[FileId], row: file::ActiveModel) -> Result<(), Error> {
         let tx = self.db.begin().await?;
         for some in ids.chunks(IDS_PER_QUERY) {
             file::Entity::update_many()
-                .col_expr(file::Column::Deleting, Expr::value(true))
+                .set(row.clone())
                 .filter(file::Column::Id.is_in(some.iter().map(|id| id.0)))
+                .filter(file::Column::Deleting.eq(false))
                 .exec(&tx)
                 .await?;
         }

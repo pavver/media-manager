@@ -2,6 +2,7 @@
 
 Integration tests through the public API, in one binary. `support.rs` has the fake source.
 
+- `batch.rs` - flags, deletion and statistics by a filter
 - `cleanup.rs` - rules at work on a real store
 - `crash.rs` - kills a busy process and checks the store it leaves
 - `databases.rs` - PostgreSQL and MySQL, when their URLs are set

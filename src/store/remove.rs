@@ -8,8 +8,8 @@ use super::{Inner, disk, now_ms};
 use crate::cleanup::{Rule, still_chosen};
 use crate::error::Error;
 use crate::types::{FileId, FileInfo, FileState, Ownership};
-use std::collections::HashMap;
-use std::sync::Weak;
+use std::collections::{HashMap, HashSet};
+use std::sync::{MutexGuard, PoisonError, Weak};
 
 pub(super) enum RemoveBy {
     Application,
@@ -20,8 +20,8 @@ pub(super) enum RemoveBy {
 }
 
 impl Inner {
-    /// Delete the file and everything derived from it.
-    pub(super) async fn remove(&self, id: FileId, by: RemoveBy) -> Result<(), Error> {
+    /// Delete the file and everything derived from it; returns them all.
+    pub(super) async fn remove(&self, id: FileId, by: RemoveBy) -> Result<Vec<FileId>, Error> {
         let mut live = self.live.lock().await;
         let group = self.index.group(id).await?;
         self.refuse_locked(&group).await?;
@@ -44,11 +44,21 @@ impl Inner {
             RemoveBy::NothingWritten => {}
         }
         let ids: Vec<FileId> = group.iter().map(|record| record.info.id).collect();
-        self.index.begin_delete(&ids).await?;
+        // Before the mark in the index, from which on the background task may erase the rest.
+        self.leaving().extend(&ids);
+        if let Err(error) = self.index.begin_delete(&ids).await {
+            self.leaving().retain(|id| !ids.contains(id));
+            return Err(error);
+        }
         for id in &ids {
-            if let Some(file) = live.remove(id).and_then(|file| file.upgrade()) {
+            let file = live.remove(id).and_then(|file| file.upgrade());
+            if file.as_ref().is_some_and(|file| file.leave_to_readers()) {
+                continue;
+            }
+            if let Some(file) = file {
                 file.mark_removed();
             }
+            self.leaving().remove(id);
         }
         drop(live);
 
@@ -56,13 +66,51 @@ impl Inner {
             RemoveBy::Rule(rule) => Some(rule.name),
             RemoveBy::Application | RemoveBy::NothingWritten => None,
         };
-        for id in ids {
+        for id in &ids {
             self.emit(Event::Removed {
-                id,
+                id: *id,
                 rule: rule.clone(),
             });
         }
-        self.erase(group.iter().map(|record| &record.info)).await
+        self.erase(group.iter().map(|record| &record.info)).await?;
+        Ok(ids)
+    }
+
+    /// Deleted files that are still being read.
+    fn leaving(&self) -> MutexGuard<'_, HashSet<FileId>> {
+        self.leaving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last reader of a deleted file has closed: stop its download and erase it.
+    pub(super) async fn let_go(&self, file: &Live) {
+        file.mark_removed();
+        let stopped = file.settled().await;
+        self.leaving().remove(&file.id);
+        if let Err(error) = stopped.and(self.finish_deletions().await) {
+            tracing::error!(id = %file.id, %error, "cannot erase a deleted file, will try again");
+        }
+    }
+
+    /// A deleted file has no row to save to any more, which must not stop a download that goes on
+    /// for its readers.
+    pub(super) async fn unless_leaving(
+        &self,
+        file: &Live,
+        saved: Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !matches!(saved, Err(Error::Removed)) {
+            return saved;
+        }
+        // The deletion holds the lock until it has decided about the readers.
+        let _live = self.live.lock().await;
+        if file.is_leaving() { Ok(()) } else { saved }
+    }
+
+    /// Tell about a file, unless it is deleted for everyone but its readers.
+    pub(super) fn emit_of(&self, file: &Live, event: Event) {
+        if !file.is_leaving() {
+            self.emit(event);
+        }
     }
 
     async fn refuse_locked(&self, group: &[Record]) -> Result<(), Error> {
@@ -91,10 +139,13 @@ impl Inner {
         Ok(begun.len())
     }
 
-    /// Erase what can be erased; the first failure is returned, and that file stays marked.
+    /// Erase what can be erased and is not being read; the first failure is returned, and that file stays marked.
     async fn erase(&self, files: impl Iterator<Item = &FileInfo>) -> Result<(), Error> {
         let mut result = Ok(());
         for file in files {
+            if self.leaving().contains(&file.id) {
+                continue;
+            }
             let erased = match file.ownership {
                 Ownership::Managed => disk::erase(&file.path),
                 Ownership::External => Ok(()),

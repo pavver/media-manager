@@ -4,6 +4,7 @@ The engine. Owns the directory of the store and its tables; everything else goes
 Rule for every change: the index row appears before the file and goes after it, and the index
 promises only bytes that are already synced.
 
+- `batch.rs` - operations on every file that matches a filter, and how much they take
 - `builder.rs` - settings of a store and opening it
 - `catalog.rs` - adds and finds files, with the state of those in use
 - `cleaner.rs` - runs the cleanup rules in the background and on request

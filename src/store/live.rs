@@ -27,6 +27,9 @@ pub(super) struct Progress {
     /// Grows when the loaded bytes are thrown away; a reader of an older epoch must stop.
     pub epoch: u64,
     pub removed: bool,
+    /// Deleted, but not for the readers that are open: they finish, and the download goes on for
+    /// them. Set before `removed`, which follows when the last of them has closed.
+    pub leaving: bool,
     /// The one who writes the file now.
     pub active: Option<Active>,
 }
@@ -72,6 +75,7 @@ impl Live {
                 error: info.last_error.clone(),
                 epoch: 0,
                 removed: false,
+                leaving: false,
                 active: None,
             }),
             readers: Mutex::default(),
@@ -118,6 +122,25 @@ impl Live {
                 active.cancel.cancel();
             }
         });
+    }
+
+    /// Leave a file that is being deleted to its readers. `false` when nobody reads it, or when the
+    /// application writes it, for then the bytes they wait for will not come.
+    pub fn leave_to_readers(&self) -> bool {
+        // Under the lock of the readers, so that the last of them cannot close unnoticed.
+        let readers = self.readers();
+        self.progress.send_if_modified(|progress| {
+            let written = progress
+                .active
+                .as_ref()
+                .is_some_and(|active| active.role == Role::Application);
+            progress.leaving = !readers.places.is_empty() && !written;
+            progress.leaving
+        })
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.progress.borrow().leaving
     }
 
     fn readers(&self) -> MutexGuard<'_, Readers> {
@@ -190,6 +213,13 @@ impl Presence {
         self.live.demanded.notify_one();
     }
 
+    /// Close the reader. `true` when it was the last one of a file that is left to its readers.
+    pub fn leave(&self) -> bool {
+        let mut readers = self.live.readers();
+        readers.places.remove(&self.key);
+        readers.places.is_empty() && self.live.is_leaving()
+    }
+
     fn set(&self, offset: u64, waiting: Option<u64>) {
         let place = Place { offset, waiting };
         self.live.readers().places.insert(self.key, place);
@@ -198,7 +228,7 @@ impl Presence {
 
 impl Drop for Presence {
     fn drop(&mut self) {
-        self.live.readers().places.remove(&self.key);
+        self.leave();
     }
 }
 

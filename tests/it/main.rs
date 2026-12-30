@@ -1,5 +1,6 @@
 //! Integration tests, in one binary so that they link once.
 
+mod batch;
 mod cleanup;
 mod crash;
 #[cfg(any(feature = "postgres", feature = "mysql"))]

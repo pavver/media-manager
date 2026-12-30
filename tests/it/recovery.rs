@@ -220,3 +220,19 @@ async fn what_is_written_is_saved_on_request_and_every_few_megabytes() {
     writer.write(&content(5 * MB)).await.unwrap();
     assert!(saved(&dir, writer.id()).await.contains("5242885"));
 }
+
+#[tokio::test]
+async fn a_file_deleted_while_it_was_read_is_erased_at_the_next_start() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let info = put(&store, FileAttrs::default(), CopyKind::Sole, b"read").await;
+    let reader = store.read(info.id, ..).await.unwrap();
+    store.remove(info.id).await.unwrap();
+    store.close().await;
+    drop(reader);
+    assert!(info.path.exists());
+    let store = open(&dir).await;
+    assert_eq!(store.recovery().deletions_finished, 1);
+    assert!(store.recovery().orphans.is_empty());
+    assert!(!info.path.exists());
+}

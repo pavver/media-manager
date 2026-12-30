@@ -8,6 +8,17 @@ use serde_json::json;
 use std::time::Duration;
 use tempfile::TempDir;
 
+/// Wait until the file is erased.
+async fn gone(path: &std::path::Path) {
+    let erased = async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let erased = tokio::time::timeout(Duration::from_secs(5), erased).await;
+    erased.expect("the file is still on the disk");
+}
+
 fn named(namespace: &str) -> FileAttrs {
     FileAttrs {
         namespace: namespace.into(),
@@ -198,9 +209,17 @@ async fn an_open_reader_finishes_a_deleted_file() {
     let store = open(&dir).await;
     let info = put(&store, FileAttrs::default(), CopyKind::Sole, &bytes).await;
     let reader = store.read(info.id, ..).await.unwrap();
+    let mut events = store.events();
     store.remove(info.id).await.unwrap();
-    assert!(!info.path.exists());
+    let (id, rule) = (info.id, None);
+    assert_eq!(events.try_recv().unwrap(), Event::Removed { id, rule });
+    assert!(store.list(&ListQuery::default()).await.unwrap().is_empty());
+    // The background task must not take the file away from its reader.
+    store.set_cleanup(Default::default()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(info.path.exists());
     assert!(read_all(reader).await.unwrap() == bytes);
+    gone(&info.path).await;
 }
 
 #[tokio::test]

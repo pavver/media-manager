@@ -284,23 +284,65 @@ async fn a_paused_download_keeps_its_bytes_over_a_restart() {
 }
 
 #[tokio::test]
-async fn deleting_a_download_stops_it_and_its_readers() {
+async fn a_deleted_download_goes_on_for_its_readers_and_for_nobody_else() {
     let dir = TempDir::new().unwrap();
-    let source = Fake::new(content(3 * MB));
+    let bytes = content(9 * MB);
+    let source = Fake::new(bytes.clone());
     source.allow(MB);
     let store = open_with(&dir, &source).await;
     let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
-    let reader = tokio::spawn(read_all(store.read(info.id, ..).await.unwrap()));
+    let reader = store.read(info.id, ..).await.unwrap();
+    let early = store.read(info.id, ..).await.unwrap();
     wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
+    let mut events = store.events();
     store.remove(info.id).await.unwrap();
+    assert!(matches!(store.get(info.id).await, Err(Error::NotFound)));
+    assert!(matches!(
+        store.read(info.id, ..).await,
+        Err(Error::NotFound)
+    ));
+    drop(early);
     source.allow(usize::MAX);
-    assert!(matches!(reader.await.unwrap(), Err(Error::Removed)));
+    assert!(read_all(reader).await.unwrap() == bytes);
+    let (id, rule) = (info.id, None);
+    assert_eq!(events.recv().await.unwrap(), Event::Removed { id, rule });
+    assert!(events.try_recv().is_err(), "nothing more is told of it");
     // The same origin starts from nothing, as a new file.
     let again = store.fetch(origin(), FileAttrs::default()).await.unwrap();
     assert_ne!(again.id, info.id);
     wait_until(&store, again.id, |i| i.state == FileState::Complete).await;
     store.close().await;
     assert!(!info.path.exists());
+}
+
+#[tokio::test]
+async fn a_deleted_download_stops_with_its_last_reader() {
+    let dir = TempDir::new().unwrap();
+    let source = Fake::new(content(3 * MB));
+    source.allow(MB);
+    let store = open_with(&dir, &source).await;
+    let fetch = async || {
+        let info = store.fetch(origin(), FileAttrs::default()).await.unwrap();
+        wait_until(&store, info.id, |i| i.loaded == MB as u64).await;
+        info
+    };
+    let unread = fetch().await;
+    store.remove(unread.id).await.unwrap();
+    assert!(!unread.path.exists());
+    let info = fetch().await;
+    let reader = store.read(info.id, ..).await.unwrap();
+    store.remove(info.id).await.unwrap();
+    assert!(info.path.exists());
+    drop(reader);
+    let erased = async {
+        while info.path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let erased = tokio::time::timeout(Duration::from_secs(5), erased).await;
+    erased.expect("the file is still on the disk");
+    // A download that still ran would hang here.
+    store.close().await;
 }
 
 #[tokio::test]

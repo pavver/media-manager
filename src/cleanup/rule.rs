@@ -1,6 +1,6 @@
 //! The rules themselves: plain serializable data, so an application can store and edit them.
 
-use crate::types::{Category, FileInfo, FileState};
+use crate::types::{Category, FileId, FileInfo, FileState};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -53,6 +53,8 @@ pub enum Filter {
     Owner(String),
     Tag(String),
     Source(String),
+    /// Derived directly from this file.
+    Parent(FileId),
     State(FileState),
     /// At least this many bytes on the disk.
     MinSize(u64),
@@ -73,13 +75,14 @@ impl Filter {
         Self::All(Vec::new())
     }
 
-    pub(super) fn matches(&self, file: &FileInfo, criteria: Option<&dyn Criteria>) -> bool {
+    pub(crate) fn matches(&self, file: &FileInfo, criteria: Option<&dyn Criteria>) -> bool {
         match self {
             Self::Category(category) => file.attrs.category == *category,
             Self::Namespace(namespace) => file.attrs.namespace == *namespace,
             Self::Owner(owner) => file.attrs.owner.as_ref() == Some(owner),
             Self::Tag(tag) => file.attrs.tags.contains(tag),
             Self::Source(source) => file.origin.as_ref().is_some_and(|o| o.source == *source),
+            Self::Parent(parent) => file.attrs.parent == Some(*parent),
             Self::State(state) => file.state == *state,
             Self::MinSize(size) => file.loaded >= *size,
             Self::MaxSize(size) => file.loaded <= *size,
@@ -91,7 +94,7 @@ impl Filter {
         }
     }
 
-    fn uses_custom(&self) -> bool {
+    pub(crate) fn uses_custom(&self) -> bool {
         match self {
             Self::Custom(_) => true,
             Self::All(filters) | Self::Any(filters) => filters.iter().any(Self::uses_custom),
