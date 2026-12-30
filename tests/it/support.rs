@@ -2,10 +2,10 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use media_manager::source::{ByteStream, Source, SourceError, SourceInfo};
 use media_manager::{
-    ByteRange, CopyKind, DownloadConfig, Error, FileAttrs, FileId, FileInfo, Origin, Reader, Store,
+    CopyKind, DownloadConfig, Error, FileAttrs, FileId, FileInfo, Origin, Reader, Store,
     StoreBuilder, connect_sqlite,
 };
 use std::collections::VecDeque;
@@ -86,6 +86,8 @@ pub async fn wait_until(store: &Store, id: FileId, ready: impl Fn(&FileInfo) -> 
 pub enum Fault {
     /// The next `open` sends this many bytes and closes.
     CloseAfter(usize),
+    /// The next `open` sends this many bytes and breaks.
+    BreakAfter(usize),
     /// The next `open` is refused.
     Refuse(SourceError),
 }
@@ -100,7 +102,7 @@ struct State {
     content: Vec<u8>,
     info: SourceInfo,
     faults: VecDeque<Fault>,
-    opened: Vec<Option<ByteRange>>,
+    opened: Vec<(u64, Option<u64>)>,
 }
 
 impl Fake {
@@ -145,7 +147,7 @@ impl Fake {
         state.content = content;
     }
 
-    pub fn opened(&self) -> Vec<Option<ByteRange>> {
+    pub fn opened(&self) -> Vec<(u64, Option<u64>)> {
         self.state.lock().unwrap().opened.clone()
     }
 }
@@ -159,27 +161,31 @@ impl Source for Fake {
     async fn open(
         &self,
         _key: &str,
-        range: Option<ByteRange>,
+        start: u64,
+        end: Option<u64>,
         version: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         let mut state = self.state.lock().unwrap();
-        state.opened.push(range);
+        state.opened.push((start, end));
         let mut limit = usize::MAX;
+        let mut broken = None;
         match state.faults.pop_front() {
             Some(Fault::Refuse(error)) => return Err(error),
             Some(Fault::CloseAfter(bytes)) => limit = bytes,
+            Some(Fault::BreakAfter(bytes)) => {
+                limit = bytes;
+                broken = Some(Err(SourceError::Transient("broken".into())));
+            }
             None => {}
         }
         if version != state.info.version.as_deref() {
             return Err(SourceError::Changed);
         }
-        let mut bytes = match range {
-            Some(range) => state.content[range.start as usize..range.end as usize].to_vec(),
-            None => state.content.clone(),
-        };
+        let end = end.map_or(state.content.len(), |end| end as usize);
+        let mut bytes = state.content[start as usize..end].to_vec();
         bytes.truncate(limit);
         let allowed = self.allowed.subscribe();
-        Ok(Box::pin(stream::unfold(
+        let sent = stream::unfold(
             (Bytes::from(bytes), 0, allowed),
             |(mut left, sent, mut allowed)| async move {
                 if left.is_empty() {
@@ -190,6 +196,7 @@ impl Source for Fake {
                 allowed.wait_for(|&allowed| sent <= allowed).await.ok()?;
                 Some((Ok(piece), (left, sent, allowed)))
             },
-        )))
+        );
+        Ok(Box::pin(sent.chain(stream::iter(broken))))
     }
 }

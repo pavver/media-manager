@@ -1,7 +1,6 @@
 //! The server as a source of files: a phone that registers it in its own store gets a cache.
 
 use super::wire::{DownloadFile, FileError, MediaService, Part, StatFile};
-use crate::ranges::ByteRange;
 use crate::source::{ByteStream, Source, SourceError, SourceInfo};
 use crate::types::FileId;
 use async_trait::async_trait;
@@ -51,13 +50,14 @@ where
     async fn open(
         &self,
         key: &str,
-        range: Option<ByteRange>,
+        start: u64,
+        end: Option<u64>,
         version: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         let part = Part {
             id: parse(key)?,
-            start: range.map_or(0, |range| range.start),
-            end: range.map(|range| range.end),
+            start,
+            end,
             version: version.map(str::to_owned),
         };
         self.online().await?;

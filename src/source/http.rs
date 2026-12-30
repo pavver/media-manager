@@ -2,7 +2,6 @@
 
 use super::address::is_public;
 use super::{ByteStream, Source, SourceError, SourceInfo};
-use crate::ranges::ByteRange;
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -133,13 +132,16 @@ impl Source for HttpSource {
     async fn open(
         &self,
         key: &str,
-        range: Option<ByteRange>,
+        start: u64,
+        end: Option<u64>,
         expected: Option<&str>,
     ) -> Result<ByteStream, SourceError> {
         let mut headers = HeaderMap::new();
         let mut validated = false;
-        if let Some(range) = range {
-            headers = range_header(&format!("bytes={}-{}", range.start, range.end - 1))?;
+        let is_part = start > 0 || end.is_some();
+        if is_part {
+            let last = end.map_or_else(String::new, |end| (end - 1).to_string());
+            headers = range_header(&format!("bytes={start}-{last}"))?;
             let known = expected.filter(|version| is_validator(version));
             if let Some(Ok(known)) = known.map(str::parse) {
                 headers.insert(IF_RANGE, known);
@@ -148,13 +150,17 @@ impl Source for HttpSource {
         }
         let response = self.get(key, headers).await?;
         let status = response.status();
-        let is_expected = match range {
+        let is_expected = match status {
             // Anything but the asked range must not be written at its offset.
-            Some(range) if status == StatusCode::PARTIAL_CONTENT => {
-                content_range(response.headers()).is_some_and(|(start, _)| start == range.start)
+            StatusCode::PARTIAL_CONTENT if is_part => {
+                content_range(response.headers()).is_some_and(|(first, _)| first == start)
             }
-            Some(_) if status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE => false,
-            None if status == StatusCode::OK => true,
+            _ if is_part
+                && (status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) =>
+            {
+                false
+            }
+            StatusCode::OK => true,
             _ => return Err(bad_status(status)),
         };
         let headers = response.headers();
@@ -165,19 +171,19 @@ impl Source for HttpSource {
         if !is_expected || !is_same {
             return Err(SourceError::Changed);
         }
-        Ok(limited(response, self.max_size))
+        Ok(limited(response, start, self.max_size))
     }
 }
 
-/// The body, cut off with an error once it is over the limit.
-fn limited(response: Response, max_size: Option<u64>) -> ByteStream {
-    let mut received = 0;
+/// The body from `start` on, cut off with an error once the file is over the limit.
+fn limited(response: Response, start: u64, max_size: Option<u64>) -> ByteStream {
+    let mut end = start;
     let body = response.bytes_stream();
     let checked = body.map(move |chunk| {
         let chunk = chunk.map_err(|e| SourceError::Transient(describe(&e)))?;
-        received += chunk.len() as u64;
+        end += chunk.len() as u64;
         match max_size {
-            Some(max) if received > max => Err(too_large(max)),
+            Some(max) if end > max => Err(too_large(max)),
             _ => Ok(chunk),
         }
     });

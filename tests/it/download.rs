@@ -105,7 +105,7 @@ async fn a_broken_connection_goes_on_where_it_stopped() {
             .unwrap()
             == bytes
     );
-    let starts: Vec<u64> = source.opened().iter().map(|r| r.unwrap().start).collect();
+    let starts: Vec<u64> = source.opened().iter().map(|part| part.0).collect();
     assert_eq!(starts, [0, 700_000, 700_000, 800_000, 800_000]);
 }
 
@@ -134,7 +134,7 @@ async fn a_failed_download_tells_why_and_can_be_resumed() {
     store.resume(info.id).await.unwrap();
     let info = wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
     assert_eq!(info.last_error, None);
-    assert_eq!(source.opened().last().unwrap().unwrap().start, 300_000);
+    assert_eq!(source.opened().last().unwrap().0, 300_000);
     assert!(
         read_all(store.read(info.id, ..).await.unwrap())
             .await
@@ -202,7 +202,31 @@ async fn a_source_without_ranges_or_size_is_read_from_the_start() {
         assert!(read_all(end).await.unwrap() == bytes[1_500_000..]);
         let info = wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
         assert_eq!(info.size, Some(2 * MB as u64));
-        assert_eq!(source.opened(), [None, None]);
+        assert_eq!(source.opened(), [(0, None), (0, None)]);
+    }
+}
+
+#[tokio::test]
+async fn a_broken_stream_of_unknown_size_goes_on_where_it_stopped() {
+    // Without a version nothing says that the bytes are still the same.
+    for (version, again) in [(Some("1"), 700_000), (None, 0)] {
+        let dir = TempDir::new().unwrap();
+        let bytes = content(2 * MB);
+        let source = Fake::new(bytes.clone())
+            .describe(|info| {
+                info.size = None;
+                info.version = version.map(str::to_owned);
+            })
+            .fault(Fault::BreakAfter(700_000));
+        let store = open_with(&dir, &source).await;
+        let id = store
+            .fetch(origin(), FileAttrs::default())
+            .await
+            .unwrap()
+            .id;
+        wait_until(&store, id, |i| i.state == FileState::Complete).await;
+        assert!(read_all(store.read(id, ..).await.unwrap()).await.unwrap() == bytes);
+        assert_eq!(source.opened(), [(0, None), (again, None)]);
     }
 }
 
@@ -245,7 +269,7 @@ async fn a_paused_download_keeps_its_bytes_over_a_restart() {
     let resuming = builder(dir.path()).await.source("fake", source.clone());
     let store = resuming.auto_resume(true).build().await.unwrap();
     wait_until(&store, info.id, |i| i.state == FileState::Complete).await;
-    assert_eq!(source.opened().last().unwrap().unwrap().start, MB as u64);
+    assert_eq!(source.opened().last().unwrap().0, MB as u64);
     assert!(
         read_all(store.read(info.id, ..).await.unwrap())
             .await

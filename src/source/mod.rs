@@ -8,7 +8,6 @@ mod http;
 #[cfg(feature = "source-http")]
 pub use http::{HttpConfig, HttpSource};
 
-use crate::ranges::ByteRange;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::Stream;
@@ -23,7 +22,7 @@ pub struct SourceInfo {
     pub mime: Option<String>,
     /// Changes whenever the content does.
     pub version: Option<String>,
-    /// Whether `open` can start in the middle. It needs a known size to be of use.
+    /// Whether `open` can start in the middle and stop before the end.
     pub ranges: bool,
 }
 
@@ -43,12 +42,14 @@ pub enum SourceError {
 pub trait Source: Send + Sync {
     async fn probe(&self, key: &str) -> Result<SourceInfo, SourceError>;
 
-    /// Send exactly `range`, or the whole content without one. With a `version`, any other
-    /// version is [`SourceError::Changed`].
+    /// Send the bytes from `start` to `end`, or to the end of the content without one. A source
+    /// without `ranges` is asked only for all of it. With a `version`, any other version is
+    /// [`SourceError::Changed`].
     async fn open(
         &self,
         key: &str,
-        range: Option<ByteRange>,
+        start: u64,
+        end: Option<u64>,
         version: Option<&str>,
     ) -> Result<ByteStream, SourceError>;
 }

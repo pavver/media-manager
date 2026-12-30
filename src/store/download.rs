@@ -238,7 +238,18 @@ impl Transfer {
         self.adopt(&content).await?;
         match content.size {
             Some(size) if content.ranges => self.fetch_ranges(size).await?,
-            size => self.fetch_whole(size).await?,
+            None if content.ranges => {
+                let start = self
+                    .sink
+                    .claim
+                    .live
+                    .progress
+                    .borrow()
+                    .ranges
+                    .available_from(0);
+                self.fetch_to_end(start, None).await?;
+            }
+            size => self.fetch_to_end(0, size).await?,
         }
         self.sink.complete(false).await?;
         Ok(())
@@ -319,7 +330,7 @@ impl Transfer {
     /// Fetch a missing range, or its beginning when a reader starts to wait elsewhere. Returns
     /// where it stopped.
     async fn fetch_gap(&mut self, gap: ByteRange) -> Result<u64, Stop> {
-        let mut stream = self.open(Some(gap)).await?;
+        let mut stream = self.open(gap.start, Some(gap.end)).await?;
         let mut offset = gap.start;
         while offset < gap.end {
             let next = async {
@@ -353,11 +364,11 @@ impl Transfer {
         wanted_elsewhere && (fetched >= NEAR || !live.has_reader_in(around))
     }
 
-    /// Fetch from the first byte to the last: the source cannot start in the middle, or does not
-    /// know the size.
-    async fn fetch_whole(&mut self, size: Option<u64>) -> Result<(), Stop> {
-        let mut stream = self.open(None).await?;
-        let mut offset = 0;
+    /// Fetch in one go: the source cannot start in the middle, so it sends everything again, or it
+    /// does not know the size yet, and what is loaded is not asked for again.
+    async fn fetch_to_end(&mut self, start: u64, size: Option<u64>) -> Result<(), Stop> {
+        let mut stream = self.open(start, None).await?;
+        let mut offset = start;
         while let Some(chunk) = self.or_cancel(stream.next()).await? {
             let chunk = chunk?;
             if size.is_some_and(|size| offset + chunk.len() as u64 > size) {
@@ -372,12 +383,12 @@ impl Transfer {
         Ok(())
     }
 
-    async fn open(&self, range: Option<ByteRange>) -> Result<ByteStream, Stop> {
+    async fn open(&self, start: u64, end: Option<u64>) -> Result<ByteStream, Stop> {
         let version = self.sink.claim.live.progress.borrow().version.clone();
         let open = self
             .download
             .source
-            .open(&self.download.key, range, version.as_deref());
+            .open(&self.download.key, start, end, version.as_deref());
         Ok(self.or_cancel(open).await??)
     }
 }

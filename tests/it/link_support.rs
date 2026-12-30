@@ -7,6 +7,7 @@ use media_manager::link::{
     MediaServer, MediaService, MissingParts, NewContent, NewFile, PlayFile, RemoteFiles,
     RemoveFile, StatFile, WritePart,
 };
+use media_manager::source::{ByteStream, Source, SourceError, SourceInfo};
 use media_manager::{DownloadConfig, Store};
 use pv_link::auth::{AuthDecision, ClientAuth, ServerAuth};
 use pv_link::client::{ConstantBackoff, Endpoint, EndpointId, EndpointKind, ServerProfile};
@@ -180,14 +181,51 @@ impl TestServer {
     }
 }
 
+/// The server as a source that remembers from which byte it was asked.
+pub struct Asked {
+    server: RemoteFiles<App>,
+    starts: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait]
+impl Source for Asked {
+    async fn probe(&self, key: &str) -> Result<SourceInfo, SourceError> {
+        self.server.probe(key).await
+    }
+
+    async fn open(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+        version: Option<&str>,
+    ) -> Result<ByteStream, SourceError> {
+        self.starts.lock().unwrap().push(start);
+        self.server.open(key, start, end, version).await
+    }
+}
+
 /// The store of a phone, with the server as its source.
 pub async fn phone(dir: &Path, client: &Arc<ProtocolClient<App>>) -> Store {
-    std::fs::create_dir(dir).unwrap();
+    asking_phone(dir, client, &Arc::default()).await
+}
+
+/// The same, noting from which byte every download starts. The directory may be of an earlier run.
+pub async fn asking_phone(
+    dir: &Path,
+    client: &Arc<ProtocolClient<App>>,
+    starts: &Arc<Mutex<Vec<u64>>>,
+) -> Store {
+    std::fs::create_dir_all(dir).unwrap();
     let quick = DownloadConfig {
         first_pause: Duration::from_millis(5),
         ..Default::default()
     };
     let builder = builder(dir).await.downloads(quick);
-    let builder = builder.source("server", RemoteFiles::new(Arc::clone(client)));
+    let server = Asked {
+        server: RemoteFiles::new(Arc::clone(client)),
+        starts: Arc::clone(starts),
+    };
+    let builder = builder.source("server", server);
     builder.build().await.unwrap()
 }

@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use media_manager::source::{HttpConfig, HttpSource, Source, SourceError};
-use media_manager::{ByteRange, Category, FileAttrs, FileState, Origin};
+use media_manager::{Category, FileAttrs, FileState, Origin};
 use tempfile::TempDir;
 
 const SIZE: usize = 2 * MB;
@@ -121,10 +121,9 @@ async fn files_of_every_kind_of_server_arrive_whole() {
 async fn an_answer_that_is_not_the_asked_range_is_refused() {
     let base = serve().await;
     let source = local();
-    let range = Some(ByteRange::new(100, 200));
     let open = async |path: &str, version| {
         source
-            .open(&format!("{base}/{path}"), range, version)
+            .open(&format!("{base}/{path}"), 100, Some(200), version)
             .await
             .map(drop)
     };

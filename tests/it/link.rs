@@ -1,6 +1,6 @@
 //! Files over the protocol: a phone that caches, uploads, rights, the live list.
 
-use crate::link_support::{App, LONGEST_LINK, SECRET, TestServer, phone};
+use crate::link_support::{App, LONGEST_LINK, SECRET, TestServer, asking_phone, phone};
 use crate::support::{
     Fake, MB, builder, content, open, open_with, origin, put, read_all, read_some, wait_until,
 };
@@ -143,6 +143,43 @@ async fn a_phone_follows_a_recording_on_the_server() {
     writer.finish().await.unwrap();
     assert_eq!(reader.next().await.unwrap(), None);
     wait_until(&phone, id, |i| i.state == FileState::Complete).await;
+}
+
+#[tokio::test]
+async fn a_phone_never_asks_twice_for_a_piece_of_a_live_recording() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let server = TestServer::start(&store).await;
+    let client = server.connect("ann");
+    let mut writer = store.record(attrs("camera"), CopyKind::Sole).await.unwrap();
+    writer.write(b"first ").await.unwrap();
+    let view = FileView::from(store.get(writer.id()).await.unwrap());
+    let starts = Arc::default();
+    let at = dir.path().join("phone");
+    let phone = asking_phone(&at, &client, &starts).await;
+    let id = cache(&phone, &view).await;
+    wait_until(&phone, id, |i| i.loaded == 6).await;
+
+    assert_eq!(server.disconnect(), 1);
+    writer.write(b"second ").await.unwrap();
+    wait_until(&phone, id, |i| i.loaded == 13).await;
+    assert_eq!(*starts.lock().unwrap(), [0, 6]);
+
+    // The application on the phone is closed and opened again.
+    phone.close().await;
+    writer.write(b"third").await.unwrap();
+    let phone = asking_phone(&at, &client, &starts).await;
+    phone.resume(id).await.unwrap();
+    wait_until(&phone, id, |i| i.loaded == 18).await;
+    // Nothing is left to ask for once it ends at the very byte the phone has.
+    assert_eq!(server.disconnect(), 1);
+    writer.finish().await.unwrap();
+    wait_until(&phone, id, |i| i.state == FileState::Complete).await;
+    let bytes = read_all(phone.read(id, ..).await.unwrap()).await.unwrap();
+    assert_eq!(bytes, b"first second third");
+    let starts = starts.lock().unwrap();
+    assert_eq!(starts[..3], [0, 6, 13]);
+    assert!(starts[3..].iter().all(|&start| start == 18), "{starts:?}");
 }
 
 #[tokio::test]
