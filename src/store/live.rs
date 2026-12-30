@@ -243,7 +243,7 @@ impl Live {
     }
 }
 
-/// An open reader, for as long as it exists.
+/// An open reader, until it leaves.
 pub(super) struct Presence {
     live: Arc<Live>,
     key: u64,
@@ -275,12 +275,6 @@ impl Presence {
         let place = Place { offset, waiting };
         self.live.readers().places.insert(self.key, place);
         self.live.moved.notify_one();
-    }
-}
-
-impl Drop for Presence {
-    fn drop(&mut self) {
-        self.leave();
     }
 }
 

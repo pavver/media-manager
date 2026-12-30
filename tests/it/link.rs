@@ -488,3 +488,25 @@ async fn failures_the_client_can_do_nothing_about_are_told_at_once() {
     let not_found = CallError::Core(CoreError::NotFound);
     assert!(matches!(gone, Err(UploadError::Call(error)) if error == not_found));
 }
+
+#[tokio::test]
+async fn a_piece_sent_again_after_the_last_one_is_accepted() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let server = TestServer::start(&store).await;
+    let client = server.connect("ann");
+    let (attrs, size) = (attrs("photo"), 5);
+    let new = client.call(CreateUpload { attrs, size }).await.unwrap();
+    // The answer to the first may be lost, and what is there already is not written again.
+    for data in [&b"photo"[..], b"other"] {
+        let piece = WritePart {
+            id: new.id,
+            offset: 0,
+            data: Bytes::from_static(data),
+        };
+        let view = client.call(piece).await.unwrap();
+        assert_eq!(view.state, FileState::Complete);
+    }
+    let reader = store.read(new.id, ..).await.unwrap();
+    assert_eq!(read_all(reader).await.unwrap(), b"photo");
+}

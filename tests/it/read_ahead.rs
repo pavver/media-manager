@@ -5,7 +5,6 @@ use media_manager::cleanup::{Copies, Filter, Guard, Policy, Rule, Trigger};
 use media_manager::{
     DownloadConfig, Event, FileAttrs, FileId, FileInfo, FileState, Origin, Reader, Store,
 };
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -46,6 +45,8 @@ async fn only_the_window_ahead_of_a_reader_is_loaded() {
     let source = Fake::new(bytes.clone());
     let (store, info) = limited(&dir, &source).await;
     assert_eq!(settled(&store, info.id).await, 0, "nobody reads it");
+    let size = store.get(info.id).await.unwrap().size;
+    assert_eq!(size, None, "the source was asked for nothing");
 
     let mut reader = store.read(info.id, ..).await.unwrap();
     assert_eq!(settled(&store, info.id).await, AHEAD);
@@ -127,13 +128,7 @@ async fn a_download_that_waits_tells_and_saves_what_it_has() {
         }
     }
     assert_eq!(told, AHEAD);
-    // What a crash would leave: only the index knows.
-    let db = media_manager::connect_sqlite(dir.path().join("index.db"))
-        .await
-        .unwrap();
-    let sql = "SELECT ranges FROM media_files";
-    let row = db.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql));
-    let ranges: String = row.await.unwrap().unwrap().try_get("", "ranges").unwrap();
+    let ranges = saved(&dir, info.id).await;
     assert!(ranges.contains(&AHEAD.to_string()), "{ranges}");
 }
 

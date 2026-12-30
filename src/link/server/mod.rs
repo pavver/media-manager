@@ -155,7 +155,15 @@ impl<A> MediaServer<A> {
     /// Write what is missing of this piece, and complete the file when it was the last one. What
     /// is there already stays: somebody may have read it.
     async fn write(&self, id: FileId, offset: u64, data: &[u8]) -> Result<(), Error> {
-        let mut writer = self.store.resume_writing(id).await?;
+        let mut writer = match self.store.resume_writing(id).await {
+            // The same piece came before, but the client did not get the answer.
+            Err(Error::NotWritable(_))
+                if self.store.get(id).await?.state == FileState::Complete =>
+            {
+                return Ok(());
+            }
+            writer => writer?,
+        };
         let end = offset + data.len() as u64;
         for gap in writer.missing() {
             let (from, to) = (gap.start.max(offset), gap.end.min(end));

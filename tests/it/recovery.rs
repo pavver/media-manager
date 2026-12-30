@@ -3,7 +3,7 @@
 
 use crate::support::*;
 use media_manager::{CopyKind, Error, FileAttrs, FileId, FileInfo, FileState, ListQuery};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
 use std::fs;
 use tempfile::TempDir;
 
@@ -194,17 +194,6 @@ async fn an_unfinished_upload_does_not_get_in_the_way_of_resuming_downloads() {
     let builder = builder(dir.path()).await.source("fake", source);
     let store = builder.auto_resume(true).build().await.unwrap();
     wait_until(&store, fetched, |i| i.state == FileState::Complete).await;
-}
-
-/// What the index would still know after a crash right now.
-async fn saved(dir: &TempDir, id: FileId) -> String {
-    let db = media_manager::connect_sqlite(dir.path().join("index.db"));
-    let db = db.await.unwrap();
-    let id = id.to_string().replace('-', "");
-    let sql = format!("SELECT ranges FROM media_files WHERE hex(id) = upper('{id}')");
-    let row = db.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql));
-    let ranges = row.await.unwrap().unwrap().try_get("", "ranges");
-    ranges.unwrap()
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use media_manager::{
     CopyKind, DownloadConfig, Error, FileAttrs, FileId, FileInfo, Origin, Reader, Store,
     StoreBuilder, connect_sqlite,
 };
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,17 @@ pub async fn open(dir: &TempDir) -> Store {
 pub async fn open_with(dir: &TempDir, source: &Fake) -> Store {
     let builder = builder(dir.path()).await.source("fake", source.clone());
     builder.build().await.unwrap()
+}
+
+/// What the index would still know after a crash right now.
+pub async fn saved(dir: &TempDir, id: FileId) -> String {
+    let db = connect_sqlite(dir.path().join("index.db"));
+    let db = db.await.unwrap();
+    let id = id.to_string().replace('-', "");
+    let sql = format!("SELECT ranges FROM media_files WHERE hex(id) = upper('{id}')");
+    let row = db.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql));
+    let ranges = row.await.unwrap().unwrap().try_get("", "ranges");
+    ranges.unwrap()
 }
 
 pub fn origin() -> Origin {

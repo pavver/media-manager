@@ -4,6 +4,7 @@ use crate::support::*;
 use media_manager::{
     ByteRange, Category, CopyKind, Error, Event, FileAttrs, FileState, ListQuery, Origin, Ownership,
 };
+use sea_orm::ConnectionTrait;
 use serde_json::json;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -462,4 +463,15 @@ async fn a_new_database_takes_an_empty_directory_but_no_store_takes_that_of_anot
     std::fs::rename(other.path().join("store"), &stolen).unwrap();
     let wrong = builder(dir.path()).await.build().await;
     assert!(matches!(wrong.map(drop), Err(Error::WrongDirectory { .. })));
+}
+
+#[tokio::test]
+async fn an_index_of_another_version_is_refused() {
+    let dir = TempDir::new().unwrap();
+    open(&dir).await.close().await;
+    let db = media_manager::connect_sqlite(dir.path().join("index.db"));
+    let sql = "UPDATE media_store SET value = '1' WHERE name = 'schema_version'";
+    db.await.unwrap().execute_unprepared(sql).await.unwrap();
+    let refused = builder(dir.path()).await.build().await.err();
+    assert!(matches!(refused, Some(Error::OtherSchema { found, .. }) if found == "1"));
 }
