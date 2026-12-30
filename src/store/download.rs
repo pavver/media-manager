@@ -85,6 +85,9 @@ impl Inner {
             return Ok(());
         };
         let retried = info.state == FileState::Failed;
+        if retried {
+            self.emit(Event::Changed { id: info.id });
+        }
         let download = Download {
             inner: Arc::clone(self),
             source: Arc::clone(source),
@@ -120,6 +123,7 @@ impl Inner {
 
     /// Record that the download gave up.
     pub(super) async fn fail(&self, live: &Live, error: &str) -> Result<(), Error> {
+        tracing::warn!(id = %live.id, %error, "download failed");
         let saved = self.save_state(live, FileState::Failed, Some(error)).await;
         // The readers must learn it even if the index cannot.
         live.progress.send_modify(|progress| {
@@ -257,8 +261,12 @@ impl Transfer {
         let live = Arc::clone(&self.sink.claim.live);
         {
             let progress = live.progress.borrow();
+            // The end of a recording tells its size, and what is loaded stays good.
+            let ended = progress.size.is_none()
+                && content.version.is_some()
+                && content.size >= Some(progress.ranges.total());
             let same = progress.version == content.version
-                && progress.size == content.size
+                && (progress.size == content.size || ended)
                 && (content.version.is_some() || content.size.is_some());
             if !same && progress.ranges.total() > 0 {
                 return Err(SourceError::Changed.into());
@@ -287,6 +295,7 @@ impl Transfer {
             progress.size = content.size;
             progress.version.clone_from(&content.version);
         });
+        self.download.inner.emit(Event::Changed { id: live.id });
         Ok(())
     }
 

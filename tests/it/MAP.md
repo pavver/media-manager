@@ -9,6 +9,8 @@ Integration tests through the public API, in one binary. `support.rs` has the fa
 - `files.rs` - adding, reading, locking, deleting, listing
 - `http_answer.rs` - serving over HTTP: ranges, links, growing files
 - `http_source.rs` - downloads by URL against local servers
+- `link.rs` - the protocol: a caching phone, uploads, rights, the live list
+- `link_support.rs` - a server and clients over a real connection
 - `main.rs` - module tree
 - `recovery.rs` - each state a crash can leave, made by hand
 - `stress.rs` - many tasks at once, with calls abandoned in the middle

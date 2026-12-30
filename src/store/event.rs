@@ -8,6 +8,11 @@ pub enum Event {
     Added {
         id: FileId,
     },
+    /// Something else than the loaded bytes: a lock, a copy kind, a listening, or what the source
+    /// says of the content.
+    Changed {
+        id: FileId,
+    },
     /// Sent a few times a second while a file is loading.
     Progress {
         id: FileId,

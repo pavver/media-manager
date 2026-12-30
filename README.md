@@ -15,6 +15,7 @@
 - **Гнучке автоочищення**: фільтри, ліміти, строки, порядок видалення, власні критерії додатка.
 - **Захист файлів**: `locked` не дає видалити файл узагалі, `sole_copy` зачіпають лише правила, які прямо це дозволяють.
 - **Стійкість до збоїв**: перервані завантаження, записи й видалення доводяться до ладу під час відкриття.
+- **Протокол поверх `pv_link`**: телефон кешує файли сервера, upload продовжується після обриву, список файлів оновлюється наживо.
 - **HTTP Range** і тимчасові підписані посилання для браузера.
 
 ## Features
@@ -25,6 +26,8 @@
 | `sqlite`, `postgres`, `mysql` | сховище з обліком у цій базі |
 | `source-http` | завантаження за URL |
 | `http` | відповіді з Range і тимчасові посилання |
+| `link-client` | виклики протоколу та upload, збирається для wasm; разом зі сховищем ще й джерело «наш сервер» |
+| `link-server` | відповіді на ці виклики зі сховища |
 
 ## Приклад
 
@@ -63,6 +66,42 @@ Rule {
 ```sh
 cargo run --example audiobook --features sqlite,source-http,http -- <URL>
 ```
+
+## Протокол
+
+Додаток вмикає `MediaService` у свій `protocol!`, а `wire_version()` домішує до версії свого протоколу.
+
+Сервер вирішує, хто що може, через трейт `Access`:
+
+```rust
+let media = MediaServer::new(store, MyAccess).links(signer, Duration::from_secs(3600));
+hub.register::<Files, _>(media.clone());
+tokio::spawn(media.clone().publish(hub.clone()));
+
+delegate_handlers!(Host, User, |host| &host.media,
+    requests: [
+        GetFile, FetchFile, RemoveFile, CreateLink, StatFile, CreateUpload, MissingParts, WritePart,
+    ],
+    streams: [PlayFile, DownloadFile],
+);
+```
+
+Телефон реєструє сервер як джерело власного сховища й отримує кеш:
+
+```rust
+let phone = Store::builder(dir, db).source("server", RemoteFiles::new(client.clone())).build().await?;
+let (origin, attrs) = view.for_cache("server");
+let book = phone.fetch(origin, attrs).await?;
+```
+
+Upload (повторний виклик надсилає лише те, чого бракує):
+
+```rust
+let file = client.call(CreateUpload { attrs, size }).await?;
+upload_file(&client, file.id, path).await?;
+```
+
+Поки зв'язку немає, завантаження й upload чекають.
 
 ## Умови використання
 

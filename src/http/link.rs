@@ -2,7 +2,7 @@
 //!
 //! A token works any number of times until then: a player sends a request for every seek.
 
-use crate::types::FileId;
+use crate::types::{Disposition, FileId};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
@@ -13,15 +13,6 @@ use uuid::Uuid;
 const CLAIMS: usize = 16 + 8 + 1;
 /// Keeps these signatures apart from any other use of the same secret.
 const PURPOSE: &[u8] = b"media-manager link v1";
-
-/// How the browser is told to treat the file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Disposition {
-    /// Play or show it. Types that could run scripts are still saved instead.
-    Inline,
-    /// Save it.
-    Attachment,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {

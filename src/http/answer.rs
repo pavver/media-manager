@@ -1,11 +1,11 @@
 //! Turns a request for a file into a response.
 
-use super::link::{Disposition, LinkError, LinkSigner};
+use super::link::{LinkError, LinkSigner};
 use super::range::{Asked, Unsatisfiable, parse};
 use crate::error::Error;
 use crate::ranges::ByteRange;
 use crate::store::{Reader, Store};
-use crate::types::{FileId, FileInfo, FileState, Ownership};
+use crate::types::{Disposition, FileId, FileInfo, FileState, Ownership};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;

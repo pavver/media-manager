@@ -23,6 +23,10 @@ postgres = ["store", "sea-orm/sqlx-postgres"]
 mysql = ["store", "sea-orm/sqlx-mysql"]
 # Downloads by URL.
 source-http = ["store", "dep:reqwest"]
+# Types and calls of the protocol; with `store`, also the server as a source of files.
+link-client = ["dep:bytes", "dep:futures-util", "dep:pv_link", "dep:pv_protocol_core", "dep:thiserror", "dep:tracing", "bytes/serde"]
+# Answers the protocol from a store. The application decides who may do what.
+link-server = ["link-client", "http", "pv_protocol_core/server"]
 # Range/HEAD handler and temporary signed links.
 http = ["store", "dep:base64", "dep:hmac", "dep:http", "dep:http-body", "dep:sha2"]
 
@@ -39,6 +43,8 @@ futures-util = { version = "0.3", optional = true }
 hmac = { version = "0.12", optional = true }
 http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
+pv_link = { git = "https://github.com/pavver/pv_link", branch = "main", default-features = false, features = ["ws"], optional = true }
+pv_protocol_core = { git = "https://github.com/pavver/pv_protocol_core", branch = "main", optional = true }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"], optional = true }
 sea-orm = { version = "2.0.1", default-features = false, features = ["macros", "runtime-tokio-rustls", "with-uuid"], optional = true }
 sha2 = { version = "0.10", optional = true }
@@ -59,6 +65,7 @@ reqwest = { version = "0.13.4", default-features = false, features = ["stream"] 
 sea-orm = { version = "2.0.1", default-features = false }
 serde_json = "1.0.150"
 tempfile = "3"
+tokio-tungstenite = "0.30"
 tokio = { version = "1.52.3", features = ["full", "test-util"] }
 uuid = { version = "1.23.4", features = ["v4"] }
 

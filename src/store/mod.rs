@@ -26,6 +26,7 @@ pub use writer::Writer;
 
 use crate::cleanup::{Criteria, Plan, Policy};
 use crate::error::Error;
+use crate::ranges::ByteRange;
 use crate::source::Source;
 use crate::types::{CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
 use index::Index;
@@ -181,6 +182,22 @@ impl Store {
         self.inner.info(id).await
     }
 
+    /// The file that was fetched from this origin, if there is one.
+    pub async fn find(&self, namespace: &str, origin: &Origin) -> Result<Option<FileInfo>, Error> {
+        match self.inner.index.find_origin(namespace, origin).await? {
+            Some(id) => self.inner.info(id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Ranges that are not there yet; empty while the size is unknown.
+    pub async fn missing(&self, id: FileId) -> Result<Vec<ByteRange>, Error> {
+        let (_, file) = self.inner.open_live(id).await?;
+        let progress = file.progress.borrow();
+        let missing = progress.size.map(|size| progress.ranges.missing(size));
+        Ok(missing.unwrap_or_default())
+    }
+
     pub async fn list(&self, query: &ListQuery) -> Result<Vec<FileInfo>, Error> {
         self.inner.list(query).await
     }
@@ -198,19 +215,32 @@ impl Store {
     /// Forbid or allow deleting the file, both by rules and by hand.
     pub async fn set_locked(&self, id: FileId, locked: bool) -> Result<(), Error> {
         let _live = self.inner.live.lock().await;
-        self.inner.index.set_locked(id, locked).await.map_err(gone)
+        self.inner
+            .index
+            .set_locked(id, locked)
+            .await
+            .map_err(gone)?;
+        self.inner.emit(Event::Changed { id });
+        Ok(())
     }
 
     pub async fn set_copy_kind(&self, id: FileId, copy: CopyKind) -> Result<(), Error> {
         // Under the lock, so that a cleanup sees it before it deletes the file.
         let _live = self.inner.live.lock().await;
-        self.inner.index.set_copy_kind(id, copy).await.map_err(gone)
+        self.inner
+            .index
+            .set_copy_kind(id, copy)
+            .await
+            .map_err(gone)?;
+        self.inner.emit(Event::Changed { id });
+        Ok(())
     }
 
     /// Say that the file was listened to or watched to the end, or take that back.
     pub async fn set_consumed(&self, id: FileId, consumed: bool) -> Result<(), Error> {
         let at = consumed.then(now_ms);
         self.inner.index.set_consumed(id, at).await.map_err(gone)?;
+        self.inner.emit(Event::Changed { id });
         self.inner.cleanup_wanted.notify_one();
         Ok(())
     }

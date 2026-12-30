@@ -13,5 +13,6 @@ mod answer;
 mod link;
 mod range;
 
+pub use crate::types::Disposition;
 pub use answer::{FileBody, serve_file, serve_link};
-pub use link::{Disposition, Link, LinkError, LinkSigner};
+pub use link::{Link, LinkError, LinkSigner};

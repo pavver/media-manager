@@ -27,6 +27,8 @@ pub(super) struct Sink {
     unsaved: u64,
     saved_at: Instant,
     reported_at: Option<Instant>,
+    /// Bytes came since the last report.
+    unreported: bool,
 }
 
 impl Sink {
@@ -57,6 +59,7 @@ impl Sink {
             unsaved: 0,
             saved_at: Instant::now(),
             reported_at: None,
+            unreported: false,
         })
     }
 
@@ -108,9 +111,15 @@ impl Sink {
             .reported_at
             .is_some_and(|at| at.elapsed() < REPORT_EVERY)
         {
+            self.unreported = true;
             return;
         }
         self.reported_at = Some(Instant::now());
+        self.report_now();
+    }
+
+    fn report_now(&mut self) {
+        self.unreported = false;
         let progress = self.claim.live.progress.borrow();
         self.inner.emit(Event::Progress {
             id: self.claim.live.id,
@@ -152,7 +161,9 @@ impl Sink {
             .await?;
         self.unsaved = 0;
         let cut = self.file.set_len(0).await;
-        cut.map_err(Error::io(&self.claim.live.path))
+        cut.map_err(Error::io(&self.claim.live.path))?;
+        self.report_now();
+        Ok(())
     }
 
     /// Every byte is there: from now on the file is complete. Without a known size, the bytes
@@ -187,6 +198,7 @@ impl Sink {
             progress.size = Some(size);
             progress.state = FileState::Complete;
         });
+        self.unreported = false;
         self.inner.emit(Event::Completed { id });
         self.inner.cleanup_wanted.notify_one();
         Ok(())
@@ -197,6 +209,14 @@ impl Sink {
         self.sync_data().await?;
         self.unsaved = 0;
         self.inner.fail(&self.claim.live, error).await
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if self.unreported {
+            self.report_now();
+        }
     }
 }
 

@@ -132,11 +132,14 @@ impl Inner {
     }
 
     pub(super) async fn list(&self, query: &ListQuery) -> Result<Vec<FileInfo>, Error> {
-        let live = self.live.lock().await;
-        let shared: HashMap<FileId, Arc<Live>> = live
-            .iter()
-            .filter_map(|(id, file)| Some((*id, file.upgrade()?)))
-            .collect();
+        // Taken before the query, as in `share`. The lock is not held for a query that may be long.
+        let shared: HashMap<FileId, Arc<Live>> = {
+            let live = self.live.lock().await;
+            let in_use = live
+                .iter()
+                .filter_map(|(id, file)| Some((*id, file.upgrade()?)));
+            in_use.collect()
+        };
         let mut files = Vec::new();
         for record in self.index.list(query).await? {
             let mut info = record.info;

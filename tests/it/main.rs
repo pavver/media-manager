@@ -9,6 +9,10 @@ mod files;
 #[cfg(feature = "http")]
 mod http_answer;
 mod http_source;
+#[cfg(feature = "link-server")]
+mod link;
+#[cfg(feature = "link-server")]
+mod link_support;
 mod recovery;
 mod stress;
 mod support;

@@ -94,6 +94,15 @@ impl Origin {
     }
 }
 
+/// How the browser is told to treat the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Disposition {
+    /// Play or show it. Types that could run scripts are still saved instead.
+    Inline,
+    /// Save it.
+    Attachment,
+}
+
 /// The store erases a managed file; it only forgets an external one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ownership {
@@ -123,6 +132,7 @@ pub struct FileAttrs {
     pub category: Category,
     pub mime: Option<String>,
     pub tags: Vec<String>,
+    #[serde(with = "json")]
     pub meta: serde_json::Value,
 }
 
@@ -154,6 +164,31 @@ pub struct FileInfo {
     pub accessed_at: i64,
     /// When the application said the file was listened to or watched to the end.
     pub consumed_at: Option<i64>,
+}
+
+/// Any JSON. A compact format such as postcard cannot tell its type when reading, so there it goes
+/// as text.
+mod json {
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(value: &Value, to: S) -> Result<S::Ok, S::Error> {
+        if to.is_human_readable() {
+            return value.serialize(to);
+        }
+        let text = serde_json::to_string(value).map_err(S::Error::custom)?;
+        to.serialize_str(&text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
+        if from.is_human_readable() {
+            return Value::deserialize(from);
+        }
+        let text = String::deserialize(from)?;
+        serde_json::from_str(&text).map_err(D::Error::custom)
+    }
 }
 
 #[cfg(test)]

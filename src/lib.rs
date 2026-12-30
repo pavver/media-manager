@@ -11,6 +11,8 @@ mod types;
 mod error;
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "link-client")]
+pub mod link;
 #[cfg(feature = "store")]
 pub mod source;
 #[cfg(feature = "store")]
@@ -26,4 +28,6 @@ pub use store::{
     CleanupReport, DownloadConfig, Event, ListQuery, Reader, RecoveryReport, Store, StoreBuilder,
     Writer,
 };
-pub use types::{Category, CopyKind, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership};
+pub use types::{
+    Category, CopyKind, Disposition, FileAttrs, FileId, FileInfo, FileState, Origin, Ownership,
+};

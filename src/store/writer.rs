@@ -65,6 +65,17 @@ impl Writer {
         self.sink().save().await
     }
 
+    /// Save what is written and let the file go. Once this returns, an upload can be continued by
+    /// another writer, while after a plain drop that takes a moment more.
+    pub async fn close(mut self) -> Result<(), Error> {
+        let sink = self
+            .sink
+            .take()
+            .expect("the sink is taken only when the writer is consumed");
+        let inner = Arc::clone(&sink.inner);
+        inner.to_end(abandon(sink)).await
+    }
+
     /// Declare the file complete. When bytes are missing it fails and the file stays `Partial`.
     pub async fn finish(mut self) -> Result<FileInfo, Error> {
         let mut sink = self
