@@ -1,35 +1,26 @@
-//! Files over the protocol: a phone that caches, uploads, rights, the live list.
+//! Files over the protocol: a phone that caches, uploads, rights.
 
-use crate::link_support::{App, LONGEST_LINK, SECRET, TestServer, asking_phone, phone};
+use crate::link_support::{App, LONGEST_LINK, SECRET, TestServer, asking_phone, attrs, phone};
 use crate::support::{
-    Fake, MB, builder, content, open, open_with, origin, put, read_all, read_some, wait_until,
+    Fake, MB, content, open, open_with, origin, put, read_all, read_some, wait_until,
 };
 use bytes::Bytes;
 use media_manager::http::LinkSigner;
 use media_manager::link::{
-    CreateLink, CreateUpload, DownloadFile, FetchFile, FileError, FileView, Files, FilesQuery,
-    GetFile, MissingParts, Part, PlayFile, RemoveFile, StatFile, UploadError, WritePart, upload,
-    upload_file,
+    CreateLink, CreateUpload, DownloadFile, FetchFile, FileError, FileView, GetFile, MissingParts,
+    Part, PlayFile, RemoveFile, StatFile, UploadError, WritePart, upload, upload_file,
 };
 use media_manager::{
-    ByteRange, CopyKind, Disposition, Error, FileAttrs, FileId, FileState, ListQuery, Origin, Store,
+    ByteRange, CopyKind, Disposition, Error, FileAttrs, FileId, FileState, Origin, Store,
 };
-use pv_protocol_core::{CallError, CoreError, ProtocolClient, SubscriptionUpdate};
+use pv_protocol_core::{CallError, CoreError, ProtocolClient};
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 type Client = Arc<ProtocolClient<App>>;
-
-fn attrs(name: &str) -> FileAttrs {
-    FileAttrs {
-        name: Some(name.into()),
-        tags: vec!["public".into()],
-        meta: serde_json::json!({ "chapters": [1, 2.5, null], "author": "Леся" }),
-        ..Default::default()
-    }
-}
 
 /// A server that downloads one file for the user `ann`.
 async fn book(source: &Fake) -> (TempDir, Store, TestServer, Client, FileView) {
@@ -290,6 +281,19 @@ async fn an_upload_goes_on_after_broken_connections() {
 }
 
 #[tokio::test]
+async fn an_upload_whose_file_became_shorter_fails_instead_of_sending_other_bytes() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir).await;
+    let server = TestServer::start(&store).await;
+    let client = server.connect("ann");
+    let (attrs, size) = (attrs("photo"), 6);
+    let id = client.call(CreateUpload { attrs, size }).await.unwrap().id;
+    let short = upload(&client, id, |_| async { Ok(Bytes::from_static(b"abc")) }).await;
+    assert!(matches!(short, Err(UploadError::Read(e)) if e.kind() == ErrorKind::UnexpectedEof));
+    assert_eq!(store.get(id).await.unwrap().loaded, 0);
+}
+
+#[tokio::test]
 async fn an_upload_left_by_one_program_is_finished_by_the_next() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir).await;
@@ -474,82 +478,4 @@ async fn failures_the_client_can_do_nothing_about_are_told_at_once() {
     let gone = upload(&client, view.id, |_| async { Ok(Bytes::new()) }).await;
     let not_found = CallError::Core(CoreError::NotFound);
     assert!(matches!(gone, Err(UploadError::Call(error)) if error == not_found));
-}
-
-#[tokio::test]
-async fn the_list_of_files_is_live_and_shows_only_what_may_be_seen() {
-    let dir = TempDir::new().unwrap();
-    let source = Fake::new(content(2 * MB));
-    source.allow(MB);
-    let store = builder(dir.path()).await.source("fake", source.clone());
-    let store = store.build().await.unwrap();
-    let server = TestServer::start(&store).await;
-    let first = put(&store, attrs("first"), CopyKind::Sole, b"1").await;
-    put(&store, FileAttrs::default(), CopyKind::Sole, b"hidden").await;
-
-    let client = server.connect("bob");
-    let mut list = client.watch::<Files>(FilesQuery::default(), 50).unwrap();
-    let mut until = async |ready: &dyn Fn(&[FileView]) -> bool| {
-        let wait = async {
-            loop {
-                match list.next().await.expect("the list ended") {
-                    SubscriptionUpdate::Changes { items, .. } if ready(&items) => return items,
-                    SubscriptionUpdate::Changes { .. } => {}
-                    SubscriptionUpdate::Reset(reason) => panic!("{reason:?}"),
-                }
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(5), wait).await;
-        waited.expect("the list did not change as it should")
-    };
-    until(&|files| files.len() == 1 && files[0].id == first.id).await;
-    let added = store.fetch(origin(), attrs("second")).await.unwrap().id;
-    until(&|files| files.len() == 2 && files[0].id == added && files[0].loaded > 0).await;
-    put(&store, FileAttrs::default(), CopyKind::Sole, b"hidden too").await;
-    source.allow(usize::MAX);
-    store.pause(added).await.unwrap();
-    store.resume(added).await.unwrap();
-    until(&|files| files[0].state == FileState::Complete && files.len() == 2).await;
-    store.set_locked(first.id, true).await.unwrap();
-    until(&|files| files[1].locked).await;
-    store.remove(added).await.unwrap();
-    until(&|files| files.len() == 1 && files[0].id == first.id).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_window_far_down_a_heavy_list_is_not_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = open(&dir).await;
-    // Together more than one message may carry.
-    let meta = serde_json::json!("x".repeat(15 * 1024));
-    for _ in 0..150 {
-        let heavy = FileAttrs {
-            owner: Some("bob".into()),
-            meta: meta.clone(),
-            ..Default::default()
-        };
-        put(&store, heavy, CopyKind::Sole, b"x").await;
-    }
-    let all = store.list(&ListQuery::default()).await.unwrap();
-    let last: Vec<FileId> = all[145..].iter().map(|file| file.id).collect();
-
-    let server = TestServer::start(&store).await;
-    let client = server.connect("bob");
-    let mut list = client.watch::<Files>(FilesQuery::default(), 5).unwrap();
-    list.set_window(145, 5);
-    let far = async {
-        loop {
-            match list.next().await.expect("the list ended") {
-                SubscriptionUpdate::Changes {
-                    items, offset: 145, ..
-                } => return items,
-                SubscriptionUpdate::Changes { .. } => {}
-                SubscriptionUpdate::Reset(reason) => panic!("{reason:?}"),
-            }
-        }
-    };
-    let far = tokio::time::timeout(Duration::from_secs(5), far).await;
-    let far = far.expect("the window did not move");
-    let far: Vec<FileId> = far.iter().map(|file| file.id).collect();
-    assert_eq!(far, last);
 }

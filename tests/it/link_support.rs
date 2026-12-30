@@ -8,7 +8,7 @@ use media_manager::link::{
     RemoveFile, StatFile, WritePart,
 };
 use media_manager::source::{ByteStream, Source, SourceError, SourceInfo};
-use media_manager::{DownloadConfig, Store};
+use media_manager::{DownloadConfig, FileAttrs, Store};
 use pv_link::auth::{AuthDecision, ClientAuth, ServerAuth};
 use pv_link::client::{ConstantBackoff, Endpoint, EndpointId, EndpointKind, ServerProfile};
 use pv_link::crypto::{Keypair, MemoryKeyStore, PublicKey};
@@ -66,6 +66,16 @@ delegate_handlers!(Host, User, |host| &host.media,
     ],
     streams: [PlayFile, DownloadFile],
 );
+
+/// Attributes of a public file.
+pub fn attrs(name: &str) -> FileAttrs {
+    FileAttrs {
+        name: Some(name.into()),
+        tags: vec!["public".into()],
+        meta: serde_json::json!({ "chapters": [1, 2.5, null], "author": "Леся" }),
+        ..Default::default()
+    }
+}
 
 struct AnyName;
 

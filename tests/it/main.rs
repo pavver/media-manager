@@ -13,6 +13,8 @@ mod http_source;
 mod link;
 #[cfg(feature = "link-server")]
 mod link_support;
+#[cfg(feature = "link-server")]
+mod live_list;
 mod recovery;
 mod stress;
 mod support;

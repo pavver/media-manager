@@ -29,8 +29,9 @@ pub enum UploadError {
 /// Send what the server lacks of the file made with [`super::CreateUpload`]. `read` gives the bytes
 /// of a range.
 ///
-/// While the device is offline it waits, for as long as it takes: drop it to give up. Dropped or failed, it can be called again, also after a
-/// restart of the application: only the missing parts are sent.
+/// While the device is offline it waits, for as long as it takes: drop it to give up. Dropped or
+/// failed, it can be called again, also after a restart of the application: only the missing parts
+/// are sent.
 pub async fn upload<P, F, R>(
     client: &ProtocolClient<P>,
     id: FileId,

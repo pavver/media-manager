@@ -179,3 +179,34 @@ async fn custom_criteria_need_the_application() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].attrs.name.as_deref(), Some("keep"));
 }
+
+#[tokio::test]
+async fn rules_obey_a_changed_copy_kind_and_an_order_of_the_application() {
+    let dir = TempDir::new().unwrap();
+    let store = builder(dir.path()).await.criteria(ByName);
+    let store = store.build().await.unwrap();
+    let mut files = Vec::new();
+    for name in ["b", "a", "c"] {
+        let attrs = FileAttrs {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        files.push(put(&store, attrs, CopyKind::Sole, b"x").await.id);
+    }
+    let by_name = vec![OrderBy::Custom("name".into())];
+    let limit = rule("limit", Trigger::Count(2), by_name);
+    store.set_cleanup(policy(vec![limit])).unwrap();
+    // The only copies are not for this rule.
+    assert!(store.clean_up().await.unwrap().deleted.is_empty());
+    for &id in &files {
+        store
+            .set_copy_kind(id, CopyKind::Replaceable)
+            .await
+            .unwrap();
+    }
+    store.clean_up().await.unwrap();
+    let mut left = store.list(&ListQuery::default()).await.unwrap();
+    left.sort_by_key(|file| file.attrs.name.clone());
+    let left: Vec<_> = left.iter().map(|file| file.id).collect();
+    assert_eq!(left, [files[0], files[2]]);
+}

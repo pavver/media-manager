@@ -249,6 +249,11 @@ async fn a_recording_is_followed_and_can_be_seeked() {
     assert_eq!(middle.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(header(&middle, "content-range"), "bytes 40000-99999/*");
     assert!(middle.bytes().await.unwrap() == bytes[40_000..100_000]);
+    let bounded = server.get(id, &[("range", "bytes=40000-49999")]).await;
+    assert_eq!(header(&bounded, "content-range"), "bytes 40000-49999/*");
+    assert!(bounded.bytes().await.unwrap() == bytes[40_000..50_000]);
+    let beyond = server.get(id, &[("range", "bytes=40000-999999")]).await;
+    assert_eq!(header(&beyond, "content-range"), "bytes 40000-99999/*");
     // At the live edge the answer comes with the next bytes.
     let edge = server.get(id, &[("range", "bytes=100000-")]);
     let (edge, ()) = tokio::join!(edge, async {
